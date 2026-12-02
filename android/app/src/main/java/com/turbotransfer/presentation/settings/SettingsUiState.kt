@@ -9,6 +9,8 @@ data class SettingsUiState(
         val deviceName: String = "",
         val prefer5Ghz: Boolean = true,
         val autoWakeLock: Boolean = true,
+        val themeMode: String = "system",
+        val autoStopReceiveMinutes: Int = 0,
         val userMessage: String? = null,
         val isBenchmarking: Boolean = false,
         val isCalibrating: Boolean = false,
@@ -17,6 +19,7 @@ data class SettingsUiState(
         val calibrationProgress: FfiCalibrationProgressUpdate? = null,
         val savedCalibration: FfiSavedCalibrationConfig? = null,
         val targetAddress: String = "",
+        val peerName: String = "Nearby PC",
         val isAllFilesAccessGranted: Boolean = false,
         val isManageStorageDontAskAgain: Boolean = false
 )

@@ -232,8 +232,8 @@ pub fn setup_adb_reverse(
 
 /// Configures ADB reverse tunnel for receiving files from Android and forward tunnel for hotspot metadata.
 pub fn setup_receive_adb_tunnels(serial: &str) -> Result<(), TransportError> {
-    // Stop any stale receive listener on Android phone so port 9876 is free for ADB reverse
-    let _ = trigger_android_stop_receive(serial);
+    // Disarm any active receive listener on Android without stopping an active hotspot
+    let _ = trigger_android_hotspot(serial);
     // Ensure no conflicting forward rule on 9876 exists
     let _ = remove_adb_forward(serial, 9876);
     let _ = setup_adb_reverse(serial, 9876, 9876);
@@ -271,6 +271,7 @@ fn trigger_android_action(serial: &str, action: &str) -> Result<(), TransportErr
     let _ = run_adb_cmd(&[
         "-s", serial, "shell", "am", "start",
         "-n", "com.turbotransfer/.MainActivity",
+        "--activity-single-top",
         "-a", action,
     ]);
     let _ = run_adb_cmd(&[
@@ -291,34 +292,14 @@ pub fn trigger_android_hotspot(serial: &str) -> Result<(), TransportError> {
 pub fn trigger_android_receive(serial: &str) -> Result<(), TransportError> {
     trigger_android_action(serial, "com.turbotransfer.ENTER_RECEIVE")
 }
-/// Triggers the Android app to stop Receive mode via ADB broadcast so port 9876 is released.
+/// Triggers the Android app to stop Receive mode via ADB foreground/single-top action and broadcast.
 pub fn trigger_android_stop_receive(serial: &str) -> Result<(), TransportError> {
-    let _ = run_adb_cmd(&[
-        "-s",
-        serial,
-        "shell",
-        "am",
-        "broadcast",
-        "-a",
-        "com.turbotransfer.STOP_RECEIVE",
-    ]);
-    debug!("Triggered STOP_RECEIVE broadcast on device {}", serial);
-    Ok(())
+    trigger_android_action(serial, "com.turbotransfer.STOP_RECEIVE")
 }
 
-/// Triggers the Android app to stop hotspot via ADB broadcast.
+/// Triggers the Android app to stop hotspot via ADB foreground/single-top action and broadcast.
 pub fn trigger_android_stop_hotspot(serial: &str) -> Result<(), TransportError> {
-    let _ = run_adb_cmd(&[
-        "-s",
-        serial,
-        "shell",
-        "am",
-        "broadcast",
-        "-a",
-        "com.turbotransfer.STOP_HOTSPOT",
-    ]);
-    debug!("Triggered STOP_HOTSPOT broadcast on device {}", serial);
-    Ok(())
+    trigger_android_action(serial, "com.turbotransfer.STOP_HOTSPOT")
 }
 
 /// Removes ADB reverse rule for a specific device.
@@ -442,6 +423,56 @@ pub fn stop_usb_tethering(serial: Option<&str>) -> Result<(), TransportError> {
     }
 }
 
+/// Verifies that an active TurboTransfer protocol listener on loopback responds with `Hello`.
+/// Plain TCP `connect()` is insufficient over `adb forward` because the host `adb` server
+/// accepts the local connection before checking whether Android's target port is open.
+pub fn probe_loopback_hello_sync(port: u16) -> bool {
+    use std::io::{Read, Write};
+
+    let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+    let Ok(mut stream) = std::net::TcpStream::connect_timeout(&addr, std::time::Duration::from_millis(200)) else {
+        return false;
+    };
+    let _ = stream.set_nodelay(true);
+    let _ = stream.set_read_timeout(Some(std::time::Duration::from_millis(300)));
+    let _ = stream.set_write_timeout(Some(std::time::Duration::from_millis(200)));
+
+    let hello = crate::protocol::Message::Hello(crate::protocol::HelloData {
+        device_id: uuid::Uuid::new_v4(),
+        device_name: crate::transfer::discovery::get_local_device_name(),
+        protocol_version: crate::protocol::CURRENT_PROTOCOL_VERSION,
+    });
+    let Ok(frame) = crate::protocol::encode_frame(&hello) else {
+        return false;
+    };
+    if stream.write_all(&frame).is_err() || stream.flush().is_err() {
+        return false;
+    }
+
+    let mut len_buf = [0u8; 4];
+    if stream.read_exact(&mut len_buf).is_err() {
+        return false;
+    }
+    let len = u32::from_le_bytes(len_buf) as usize;
+    if len == 0 || len > 64 * 1024 {
+        return false;
+    }
+
+    let mut full_frame = Vec::with_capacity(4 + len);
+    full_frame.extend_from_slice(&len_buf);
+    full_frame.resize(4 + len, 0);
+    if stream.read_exact(&mut full_frame[4..]).is_err() {
+        return false;
+    }
+
+    let is_hello = matches!(
+        crate::protocol::decode_frame(&full_frame),
+        Ok(crate::protocol::Message::Hello(_))
+    );
+    let _ = stream.shutdown(std::net::Shutdown::Both);
+    is_hello
+}
+
 /// Probes if the target ADB device is actively running a TurboTransfer receiver on the specified port.
 pub fn is_receiver_listening(serial: &str, port: u16) -> bool {
     #[cfg(target_os = "android")]
@@ -452,16 +483,9 @@ pub fn is_receiver_listening(serial: &str, port: u16) -> bool {
 
     #[cfg(not(target_os = "android"))]
     {
-        let _ = setup_adb_forward(serial, port, port);
-        match std::net::TcpStream::connect_timeout(
-            &std::net::SocketAddr::from(([127, 0, 0, 1], port)),
-            Duration::from_millis(150),
-        ) {
-            Ok(stream) => {
-                let _ = stream.shutdown(std::net::Shutdown::Both);
-                true
-            }
-            Err(_) => false,
+        if setup_adb_forward(serial, port, port).is_err() {
+            return false;
         }
+        probe_loopback_hello_sync(port)
     }
 }

@@ -29,10 +29,19 @@ constructor(
     init {
         _uiState.update { it.copy(destDir = settingsRepository.getReceiveDestDir()) }
 
-        // Observe receiver listening state & status from repository
         viewModelScope.launch {
             transferRepository.isListeningFlow.collect { isListening ->
                 _uiState.update { it.copy(isListening = isListening) }
+            }
+        }
+        viewModelScope.launch {
+            transferRepository.isReceiveArmedFlow.collect { armed ->
+                _uiState.update { it.copy(isReceiveArmed = armed) }
+            }
+        }
+        viewModelScope.launch {
+            transferRepository.isReceiveYieldedForTxFlow.collect { yielded ->
+                _uiState.update { it.copy(isReceiveYielded = yielded) }
             }
         }
         viewModelScope.launch {
@@ -58,21 +67,26 @@ constructor(
                 }
             }
         }
-        // Auto-start receive mode and hotspot on screen entry
-        startReceiveMode("0.0.0.0:9876")
 
-        // Network & USB probe loop
+        // Cold-launch rule: Receive & 5 GHz SoftAP remain OFF until explicitly armed.
+        // Network & USB probe loop only refreshes link readiness.
         viewModelScope.launch {
-            var previousUsb = false
             while (true) {
                 val (usb, ips) = discoveryRepository.getNetworkInterfacesAndUsb()
-                val usbNewlyConnected = usb && !previousUsb
-                previousUsb = usb
-                _uiState.update { current -> current.copy(usbAvailable = usb, detectedIps = ips) }
-                if (usbNewlyConnected && !_uiState.value.isListening) {
-                    startReceiveMode("0.0.0.0:9876")
+                _uiState.update { current ->
+                    if (current.usbAvailable == usb && current.detectedIps == ips) {
+                        current
+                    } else {
+                        current.copy(usbAvailable = usb, detectedIps = ips)
+                    }
                 }
-                delay(1500)
+                val probeIntervalMs =
+                        if (_uiState.value.isReceiveArmed || _uiState.value.isListening) {
+                            1500L
+                        } else {
+                            5000L
+                        }
+                delay(probeIntervalMs)
             }
         }
     }
@@ -105,18 +119,26 @@ constructor(
         viewModelScope.launch {
             if (_uiState.value.isListening) return@launch
             val dest = _uiState.value.destDir
+            _uiState.update { it.copy(hotspotWarning = null) }
             val res = transferRepository.enterReceiveMode(dest, address)
             when (res) {
                 is Resource.Success -> {
-                    _uiState.update { it.copy(isListening = true, statusText = res.data) }
+                    _uiState.update { it.copy(isListening = true, isReceiveArmed = true, statusText = res.data) }
                     if (!_uiState.value.hotspotState.isActive) {
-                        hotspotRepository.startHotspot(9876) {}
+                        hotspotRepository.startHotspot(9876) { hsRes ->
+                            if (hsRes is Resource.Error) {
+                                _uiState.update {
+                                    it.copy(hotspotWarning = "Listening via USB & LAN · Hotspot unavailable")
+                                }
+                            }
+                        }
                     }
                 }
                 is Resource.Error -> {
                     _uiState.update {
                         it.copy(
                                 isListening = false,
+                                isReceiveArmed = false,
                                 statusText = "Error: ${res.message}",
                                 userMessage = res.message
                         )
@@ -129,10 +151,16 @@ constructor(
 
     fun stopReceiveMode() {
         viewModelScope.launch {
-            if (!_uiState.value.isListening) return@launch
-            transferRepository.stopReceiveMode()
+            transferRepository.disarmReceiveMode()
+            hotspotRepository.stopHotspot()
             _uiState.update {
-                it.copy(isListening = false, statusText = "Receive listener stopped")
+                it.copy(
+                        isListening = false,
+                        isReceiveArmed = false,
+                        isReceiveYielded = false,
+                        hotspotWarning = null,
+                        statusText = "Idle"
+                )
             }
         }
     }

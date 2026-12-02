@@ -211,37 +211,106 @@ pub async fn resolve_and_connect_transports_with_streams(
     let mut transports: Vec<(Box<dyn Transport>, bool)> = Vec::new();
     let mut transport_names: Vec<String> = Vec::new();
 
+    let targets_explicit_custom_port = address
+        .map(|a| {
+            let trimmed = a.trim();
+            !trimmed.is_empty() && !trimmed.split(',').any(|part| part.contains("9876"))
+        })
+        .unwrap_or(false);
+
     #[cfg(not(target_os = "android"))]
-    {
-        if let Ok(devices) = UsbTransport::list_adb_devices() {
-            for dev in devices {
-                if dev.state == "device" {
-                    let _ = UsbTransport::remove_adb_reverse(&dev.serial, 9876);
-                    let _ = UsbTransport::setup_adb_forward(&dev.serial, 9876, 9876);
-                    let _ = UsbTransport::setup_adb_forward(&dev.serial, 9875, 9875);
-                    if !UsbTransport::is_receiver_listening(&dev.serial, 9876) {
-                        let _ = UsbTransport::trigger_android_receive(&dev.serial);
-                        for _ in 0..10 {
-                            tokio::time::sleep(std::time::Duration::from_millis(150)).await;
-                            if UsbTransport::is_receiver_listening(&dev.serial, 9876) {
-                                break;
-                            }
+    if !targets_explicit_custom_port {
+        let adb_prep = tokio::task::spawn_blocking(|| {
+            let devices = UsbTransport::list_adb_devices().ok()?;
+            let dev = devices.into_iter().find(|d| d.state == "device")?;
+            let _ = UsbTransport::remove_adb_reverse(&dev.serial, 9876);
+            for attempt in 0..4 {
+                if UsbTransport::setup_adb_forward(&dev.serial, 9876, 9876).is_ok() {
+                    break;
+                }
+                if attempt < 3 {
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+            }
+            let _ = UsbTransport::setup_adb_forward(&dev.serial, 9875, 9875);
+            let listening = UsbTransport::is_receiver_listening(&dev.serial, 9876);
+            Some((dev.serial, listening))
+        })
+        .await
+        .ok()
+        .flatten();
+
+        if let Some((serial, mut usb_listening)) = adb_prep {
+            if !usb_listening {
+                let s_trig = serial.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    UsbTransport::trigger_android_receive(&s_trig)
+                })
+                .await;
+                for _ in 0..24 {
+                    tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+                    let s_probe = serial.clone();
+                    let ready = tokio::task::spawn_blocking(move || {
+                        UsbTransport::is_receiver_listening(&s_probe, 9876)
+                    })
+                    .await
+                    .unwrap_or(false);
+                    if ready {
+                        usb_listening = true;
+                        break;
+                    }
+                }
+            }
+
+            if transport_pref != TransportPreference::UsbOnly {
+                let mut hotspot_cfg = WifiDirectTransport::probe_hotspot_control_channel(
+                    std::time::Duration::from_millis(250),
+                )
+                .await;
+                if hotspot_cfg.is_none()
+                    && matches!(
+                        transport_pref,
+                        TransportPreference::Combined | TransportPreference::WifiDirectOnly
+                    )
+                {
+                    for _ in 0..6 {
+                        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                        hotspot_cfg = WifiDirectTransport::probe_hotspot_control_channel(
+                            std::time::Duration::from_millis(250),
+                        )
+                        .await;
+                        if hotspot_cfg.is_some() {
+                            break;
                         }
                     }
-                    #[cfg(not(target_os = "android"))]
+                }
+
+                if let Some(config) = hotspot_cfg {
+                    let cur_ssid = WifiDirectTransport::get_current_wifi_ssid();
+                    if cur_ssid.as_deref() == Some(&config.ssid) {
+                        let cfg_clone = config.clone();
+                        let _ = tokio::task::spawn_blocking(move || {
+                            WifiDirectTransport::ensure_hotspot_probe_ip(&cfg_clone);
+                        })
+                        .await;
+                    } else if matches!(
+                        transport_pref,
+                        TransportPreference::Combined | TransportPreference::WifiDirectOnly
+                    ) || !usb_listening
                     {
-                        if let Some(config) = WifiDirectTransport::probe_hotspot_control_channel(
-                            std::time::Duration::from_millis(250),
+                        if let Ok(Ok(())) = tokio::time::timeout(
+                            std::time::Duration::from_secs(15),
+                            WifiDirectTransport::associate_wlan(&config),
                         )
                         .await
                         {
-                            let cur_ssid = WifiDirectTransport::get_current_wifi_ssid();
-                            if cur_ssid.as_deref() != Some(&config.ssid) {
-                                let _ = WifiDirectTransport::associate_wlan(&config).await;
-                            }
+                            let cfg_clone = config.clone();
+                            let _ = tokio::task::spawn_blocking(move || {
+                                WifiDirectTransport::ensure_hotspot_probe_ip(&cfg_clone);
+                            })
+                            .await;
                         }
                     }
-                    break;
                 }
             }
         }
@@ -379,18 +448,18 @@ pub async fn resolve_and_connect_transports_with_streams(
                 for hotspot_ip in &probe_ips {
                     let mut connected_any = false;
                     for stream_idx in 1..=stream_count {
-                        if let Ok(t) = tokio::time::timeout(
-                            tokio::time::Duration::from_millis(500),
+                        let res = tokio::time::timeout(
+                            tokio::time::Duration::from_millis(400),
                             TcpTransport::connect(hotspot_ip),
                         )
-                        .await
-                        {
-                            if let Ok(transport) = t {
-                                transports.push((Box::new(transport), false));
-                                transport_names
-                                    .push(format!("5 GHz Wi-Fi Direct (Stream #{})", stream_idx));
-                                connected_any = true;
-                            }
+                        .await;
+                        if let Ok(Ok(transport)) = res {
+                            transports.push((Box::new(transport), false));
+                            transport_names
+                                .push(format!("5 GHz Wi-Fi Direct (Stream #{})", stream_idx));
+                            connected_any = true;
+                        } else if stream_idx == 1 {
+                            break;
                         }
                     }
                     if connected_any {
@@ -456,7 +525,7 @@ pub async fn resolve_and_connect_transports_with_streams(
 
             // In Automatic / Multipath mode, if Wi-Fi is not yet connected via explicit address,
             // probe Wi-Fi hotspot endpoints to bond Wi-Fi with USB
-            if !wifi_connected {
+            if !wifi_connected && !targets_explicit_custom_port {
                 let mut probe_ips: Vec<String> = get_hotspot_probe_ips();
                 for fallback in ["192.168.43.1:9876", "192.168.49.1:9876", "192.168.137.1:9876"] {
                     let fallback_str = fallback.to_string();
@@ -484,20 +553,20 @@ pub async fn resolve_and_connect_transports_with_streams(
                 for hotspot_ip in &probe_ips {
                     let mut connected_any = false;
                     for stream_idx in 1..=stream_count {
-                        if let Ok(t) = tokio::time::timeout(
-                            tokio::time::Duration::from_millis(500),
+                        let res = tokio::time::timeout(
+                            tokio::time::Duration::from_millis(350),
                             TcpTransport::connect(hotspot_ip),
                         )
-                        .await
-                        {
-                            if let Ok(transport) = t {
-                                transports.push((Box::new(transport), false));
-                                transport_names.push(format!(
-                                    "5 GHz Wi-Fi Direct (Stream #{})",
-                                    stream_idx
-                                ));
-                                connected_any = true;
-                            }
+                        .await;
+                        if let Ok(Ok(transport)) = res {
+                            transports.push((Box::new(transport), false));
+                            transport_names.push(format!(
+                                "5 GHz Wi-Fi Direct (Stream #{})",
+                                stream_idx
+                            ));
+                            connected_any = true;
+                        } else if stream_idx == 1 {
+                            break;
                         }
                     }
                     if connected_any {
@@ -506,8 +575,11 @@ pub async fn resolve_and_connect_transports_with_streams(
                 }
             }
 
-            // If neither explicit address nor Wi-Fi connected USB, fallback to USB tunnel
-            if !usb_connected && transports.is_empty() {
+            // Bond USB alongside Wi-Fi when initiating unaddressed desktop transfers, or fallback when empty
+            let should_connect_usb = !usb_connected
+                && (transports.is_empty()
+                    || (address.is_none() && cfg!(not(target_os = "android"))));
+            if should_connect_usb {
                 #[cfg(target_os = "android")]
                 {
                     if let Ok(t) = tokio::time::timeout(
@@ -529,9 +601,11 @@ pub async fn resolve_and_connect_transports_with_streams(
                     if let Ok(t) = UsbTransport::connect(usb_config).await {
                         transports.push((Box::new(t), true));
                         transport_names.push("USB (ADB Tunnel)".to_string());
-                    } else if let Ok(t) = TcpTransport::connect(addr).await {
-                        transports.push((Box::new(t), true));
-                        transport_names.push("USB Tunnel".to_string());
+                    } else if transports.is_empty() {
+                        if let Ok(t) = TcpTransport::connect(addr).await {
+                            transports.push((Box::new(t), true));
+                            transport_names.push("USB Tunnel".to_string());
+                        }
                     }
                 }
             }
@@ -711,10 +785,11 @@ pub async fn start_transfer(
         wifi_window_preset,
     };
 
+    let local_name = crate::transfer::discovery::get_local_device_name();
     crate::util::runtime::spawn_task(async move {
         let res = send_file_session_multipath_ext(
             sender_id,
-            "TurboSender",
+            &local_name,
             &file_path,
             chunk_size,
             transfer_id,
@@ -861,10 +936,11 @@ pub async fn resume_transfer(
     let file_path = resolved_path;
     let custom_name = meta.file_name.clone();
 
+    let local_name = crate::transfer::discovery::get_local_device_name();
     crate::util::runtime::spawn_task(async move {
         let res = send_file_session_multipath(
             sender_id,
-            "TurboSender",
+            &local_name,
             &file_path,
             chunk_size,
             tid,

@@ -80,12 +80,24 @@ private val DarkColorScheme = darkColorScheme(
 )
 
 val ExpressiveShapes = Shapes(
-    extraSmall = RoundedCornerShape(8.dp),
-    small = RoundedCornerShape(12.dp),
-    medium = RoundedCornerShape(16.dp),
-    large = RoundedCornerShape(24.dp),
-    extraLarge = RoundedCornerShape(28.dp)
+    extraSmall = RoundedCornerShape(10.dp),
+    small = RoundedCornerShape(16.dp),
+    medium = RoundedCornerShape(24.dp),
+    large = RoundedCornerShape(28.dp),
+    extraLarge = RoundedCornerShape(36.dp)
 )
+
+object TurboShapes {
+    val HeroSculpted = RoundedCornerShape(
+        topStart = 36.dp,
+        topEnd = 12.dp,
+        bottomStart = 36.dp,
+        bottomEnd = 36.dp
+    )
+    val CardLarge = RoundedCornerShape(28.dp)
+    val TileMedium = RoundedCornerShape(22.dp)
+    val RowPill = RoundedCornerShape(18.dp)
+}
 
 @Composable
 fun TurboTransferTheme(

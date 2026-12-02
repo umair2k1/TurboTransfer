@@ -5,16 +5,17 @@
 ### Stop waiting on MTP. Stop uploading gigabytes to the cloud.  
 **Saturate the wire. Bond physical USB + 5 GHz Wi-Fi simultaneously.**
 
-*The high-octane, multipath file transfer engine forged in Rust for Windows & Android.*
+*The high-octane, multipath file transfer engine forged in Rust for Windows, Linux & Android.*
 
 [![Rust](https://img.shields.io/badge/Rust-2021_Edition-orange?logo=rust)](https://www.rust-lang.org/)
 [![Android](https://img.shields.io/badge/Android-API_26+-green?logo=android)](https://developer.android.com/)
 [![Jetpack Compose](https://img.shields.io/badge/UI-Jetpack_Compose_Material3-4285F4?logo=jetpackcompose)](https://developer.android.com/jetpack/compose)
 [![Windows](https://img.shields.io/badge/Windows-10%20%2F%2011-blue?logo=windows)](https://www.microsoft.com/windows)
+[![Linux](https://img.shields.io/badge/Linux-x86__64%20%2F%20ARM64-FCC624?logo=linux&logoColor=black)](https://www.kernel.org/)
 [![Ratatui](https://img.shields.io/badge/TUI-Ratatui_0.28-purple)](https://ratatui.rs/)
 [![UniFFI](https://img.shields.io/badge/FFI-UniFFI_0.28-red)](https://mozilla.github.io/uniffi-rs/)
 [![License](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![Tests](https://img.shields.io/badge/Tests-92%20Passed-brightgreen)](https://github.com/)
+[![Tests](https://img.shields.io/badge/Tests-116%20Passed-brightgreen)](https://github.com/)
 
 </div>
 
@@ -42,7 +43,7 @@
 | **Air-Gapped / Offline**| <img src="docs/icons/check.svg" width="13" height="13" alt="yes" /> Yes | <img src="docs/icons/x.svg" width="13" height="13" alt="no" /> Needs internet | <img src="docs/icons/alert.svg" width="13" height="13" alt="partial" /> Needs Google Play | <img src="docs/icons/check.svg" width="13" height="13" alt="yes" /> Local LAN | <img src="docs/icons/check.svg" width="13" height="13" alt="yes" /> **100% Zero-Router SoftAP** |
 | **In-Flight Integrity** | <img src="docs/icons/x.svg" width="13" height="13" alt="no" /> Blind stream | <img src="docs/icons/alert.svg" width="13" height="13" alt="partial" /> Server check | <img src="docs/icons/alert.svg" width="13" height="13" alt="partial" /> Opaque | <img src="docs/icons/alert.svg" width="13" height="13" alt="partial" /> Post-transfer SHA | <img src="docs/icons/check.svg" width="13" height="13" alt="yes" /> **xxHash64 + O(1) GF(2) CRC32c** |
 | **Congestion Control** | <img src="docs/icons/x.svg" width="13" height="13" alt="no" /> OS freeze | <img src="docs/icons/alert.svg" width="13" height="13" alt="partial" /> TCP default | <img src="docs/icons/alert.svg" width="13" height="13" alt="partial" /> Basic | <img src="docs/icons/x.svg" width="13" height="13" alt="no" /> None | <img src="docs/icons/check.svg" width="13" height="13" alt="yes" /> **Dynamic AIMD Windowing** |
-| **Terminal / CLI Power**| <img src="docs/icons/x.svg" width="13" height="13" alt="no" /> GUI only | <img src="docs/icons/alert.svg" width="13" height="13" alt="partial" /> Sync client | <img src="docs/icons/x.svg" width="13" height="13" alt="no" /> App only | <img src="docs/icons/x.svg" width="13" height="13" alt="no" /> GUI only | <img src="docs/icons/check.svg" width="13" height="13" alt="yes" /> **15-Screen TUI + `turbo` CLI** |
+| **Terminal / CLI Power**| <img src="docs/icons/x.svg" width="13" height="13" alt="no" /> GUI only | <img src="docs/icons/alert.svg" width="13" height="13" alt="partial" /> Sync client | <img src="docs/icons/x.svg" width="13" height="13" alt="no" /> App only | <img src="docs/icons/x.svg" width="13" height="13" alt="no" /> GUI only | <img src="docs/icons/check.svg" width="13" height="13" alt="yes" /> **4-Tab Hairline TUI + `turbo` CLI** |
 | **Telemetry / Diagnosis**| <img src="docs/icons/x.svg" width="13" height="13" alt="no" /> Error dialog | <img src="docs/icons/x.svg" width="13" height="13" alt="no" /> None | <img src="docs/icons/x.svg" width="13" height="13" alt="no" /> None | <img src="docs/icons/x.svg" width="13" height="13" alt="no" /> None | <img src="docs/icons/check.svg" width="13" height="13" alt="yes" /> **Microsecond Bottleneck Engine** |
 
 ---
@@ -52,9 +53,9 @@
 TurboTransfer **bonds physical USB and high-speed 5 GHz Wi-Fi links into a unified multipath stream**. It pairs a stateful control plane with a stateless data plane of independently verifiable chunks, delivering maximum aggregate throughput, automated link calibration, instant cold-resume recovery, and zero external router or internet dependencies.
 ```mermaid
 graph TD
-    subgraph Windows ["Windows 10 / 11 Host"]
-        TUI["Ratatui TUI (`tui.exe`)"]
-        CLI["CLI Tool (`turbo.exe`)"]
+    subgraph Desktop ["Windows / Linux Host"]
+        TUI["Ratatui TUI (`tui.exe` / `tui`)"]
+        CLI["CLI Tool (`turbo.exe` / `turbo`)"]
         API["Transfer API & Benchmark Engine"]
         SCHED["Multipath Scheduler & AIMD Window Controller"]
         USB_W["USB Transport (ADB Reverse Tunnel)"]
@@ -102,11 +103,11 @@ graph TD
 * **Crash-Resilient Cold Resume**: Governed by an asynchronous `MetaActor` persisting contiguous chunk bitmaps in `meta.json` on disk every 250 ms or 4 completed chunks. Transfers survive cable disconnects, process restarts, or OS power events without re-transmitting completed chunks.
 * **Whole-File Integrity Validation**: Hardware-accelerated Castagnoli **CRC32c / xxHash64** checksum verification with $O(1)$ in-flight GF(2) matrix combined CRC finalization (completing 1 GB+ verification in $<35\text{ ms}$).
 * **Zero Router / Zero Internet Requirement**: Direct Android Local-Only Hotspot (5 GHz SoftAp) or Wi-Fi Direct P2P Group Owner mode enables wire-speed transfers anywhere off the grid.
-* **Clean Architecture Android App & Foreground Service**: 100% Jetpack Compose Material 3 UI backed by a foreground `TransferService` holding `FULL_LOW_LATENCY` / `FULL_HIGH_PERF` WifiLocks and partial WakeLocks, complete with system notification pause/resume/cancel controls.
-* **Full 13-Screen Ratatui Terminal UI**: Complete terminal cockpit with 250 ms non-blocking asynchronous polling matching backend flush cycles, type-ahead search, device discovery, deep diagnostics, and interactive benchmark/calibration suites.
+* **Clean 4-Tab Material 3 Expressive Android App**: Unified `Hub · Activity · Tune · Settings` navigation backed by a foreground `TransferService` holding `FULL_LOW_LATENCY` / `FULL_HIGH_PERF` WifiLocks and partial WakeLocks, with persistent background listening across tabs and lock-screen/notification pause, resume, and cancel controls.
+* **4-Tab Hairline Ratatui Terminal UI**: Non-blocking asynchronous cockpit (`[1] Hub`, `[2] Activity`, `[3] Tune`, `[4] Settings` + `FileBrowser`) with adaptive 4-row half-block speed numerals (falling back to compact layout below 28 rows), single continuous proportional `USB` / `5 GHz` split bar, persistent `[R]`/`-r` Listen mode, `[H]` 5 GHz hotspot auto-connect, inline bottleneck breakdown drawers, CLI positional paths, and bracketed-paste drag-and-drop queueing.
 * **Clean Architecture & SOLID Domain Decomposition**: Modular Hexagonal / Ports & Adapters architecture eliminating monolithic God modules. Cleanly isolates Transfer State Registry, Endpoint Discovery, Receiver Daemon, Multi-Stream Sender, and unified $N \ge 1$ Streaming Pipeline with decoupled ADB process orchestration and zero-allocation static logger.
 * **Automation-Friendly CLI (`turbo`)**: Fast, scriptable command-line interface with real-time rolling terminal progress bars, log inspection (`turbo log`, `turbo logs`), benchmark tests (`turbo benchmark`), and link calibration sweeps (`turbo calibrate`).
-* **Snapdragon 8 Elite Native Build Offload**: Integrated developer tooling (`tools/phone-builder.ps1`) that offloads core Rust compilation and full test suites over ADB to Snapdragon 8 Elite Oryon cores in 0.2–2.5s (25x faster than host laptop).
+* **Snapdragon 8 Elite Native Build Offload**: Integrated developer tooling (`tools/phone-builder.ps1` on Windows, `tools/phone-builder.sh` on Linux) that offloads core Rust compilation and full test suites over ADB to Snapdragon 8 Elite Oryon cores in seconds.
 ---
 
 ## <img src="docs/icons/layers.svg" width="18" height="18" alt="" valign="middle" /> Project Architecture
@@ -153,14 +154,14 @@ TurboTransfer/
 │   │   │       └── mod.rs              # Telemetry re-exports & unit test matrix
 │   │   ├── turbotransfer_core.udl      # UniFFI interface definition
 │   │   └── uniffi_interface.rs         # Native UniFFI FFI exports & Tokio runtime bridge
-│   └── tests/                          # 14 integration test suites (86 automated tests)
+│   └── tests/                          # 14 integration test suites (62 active + 7 ignored tests)
 │       ├── actor_tests.rs              # MetaActor flush thresholds and crash recovery
 │       ├── benchmark_tests.rs          # Calibration sweep, config store, ephemeral files
 │       ├── chunk_benchmark_tests.rs    # Chunk memory allocation and multichannel benches
 │       ├── chunk_tests.rs              # Chunk math, xxHash64, CRC32c reference vectors
 │       ├── cold_resume_tests.rs        # Crash simulation and cold resume verification
 │       ├── direct_cli_tcp_tests.rs     # Direct TCP CLI loopback transfers
-│       ├── multipath_tests.rs          # Channel drops, duplicate ACKs, NACK retries
+│       ├── hotspot_autoconnect_live_test.rs # Live hotspot discovery & association tests
 │       ├── protocol_tests.rs           # Wire framing, length prefix, message roundtrips
 │       ├── scheduler_simulation_tests.rs # AIMD controller, latency spikes, channel balance
 │       ├── speed_optimization_tests.rs # 4x bonding, O(1) GF(2) CRC finalize, prefetching
@@ -168,17 +169,23 @@ TurboTransfer/
 │       ├── tcp_transport_tests.rs      # Direct frame exchanges, wildcard bindings
 │       ├── usb_live_test.rs            # Live USB hardware loopback tests
 │       └── wifi_direct_live_test.rs    # Live Wi-Fi Direct hardware loopback tests
-├── tui/                                # Full 15-screen Ratatui Terminal User Interface
+├── tui/                                # 4-tab hairline Ratatui Terminal User Interface
 │   ├── src/
-│   │   ├── app/                        # Decoupled TUI architecture (state vs actions)
-│   │   │   ├── actions.rs              # Transfer triggers, navigation, benchmark runners, settings
-│   │   │   ├── state.rs                # Pure UI data models, screens, tabs, file browser buffer
-│   │   │   └── mod.rs                  # Module facade & reachability unit test suite
-│   │   ├── config.rs                   # TurboSettings JSON configuration model
-│   │   ├── events.rs                   # Keyboard event dispatcher & global shortcuts
-│   │   ├── main.rs                     # Terminal setup, loop, panic & Ctrl+C safety hooks
-│   │   └── ui/                         # 15 distinct modular UI view renderers
-│   └── tests/                          # 6 automated TUI state & navigation tests
+│   │   ├── app/                        # Decoupled TUI architecture (state vs async actions)
+│   │   │   ├── actions.rs              # Transfer triggers, passive discovery, hotspot & receive ops
+│   │   │   ├── state.rs                # Hub morph state, 4 workspaces, file browser queue
+│   │   │   └── mod.rs                  # Module facade & state/reachability unit tests
+│   │   ├── config.rs                   # TurboSettings JSON config & tilde/poll helpers
+│   │   ├── events.rs                   # Tab dispatch, overlays, bracketed paste & inline editing
+│   │   ├── main.rs                     # CLI args (-r/--receive, paths), raw-mode & cleanup hooks
+│   │   ├── telemetry.rs                # Bottleneck translation & transfer log readers
+│   │   └── ui/                         # Hairline Ratatui views + TestBackend unit tests
+│   │       ├── hub.rs                  # Morphing Hub, block numerals, split bar, verdict drawer
+│   │       ├── activity.rs             # All/Resumable/Completed table & breakdown/log drawer
+│   │       ├── tune.rs                 # Calibration profile, 10-step sweep, speed test runner
+│   │       ├── settings.rs             # Interactive settings table (inline edit & cycling)
+│   │       ├── file_browser.rs         # Recursive folder/file selector with type-ahead filter
+│   │       └── mod.rs                  # Chrome bar, adaptive block glyphs, proportional split bar
 ├── cli/                                # Standalone CLI tool (`turbo`)
 │   └── src/main.rs                     # Clap subcommand parser (send, receive, benchmark, calibrate, log...)
 ├── transport/
@@ -188,19 +195,20 @@ TurboTransfer/
 ├── android/                            # Android companion application (Kotlin + Compose)
 │   ├── app/src/main/
 │   │   ├── java/com/turbotransfer/
-│   │   │   ├── MainActivity.kt         # Edge-to-edge Compose activity
+│   │   │   ├── MainActivity.kt         # Edge-to-edge Compose activity & ADB intent dispatcher
 │   │   │   ├── TurboTransferApplication.kt # Hilt application root
 │   │   │   ├── WifiHotspotManager.kt   # 5 GHz SoftAp & loopback control server
 │   │   │   ├── core/                   # Dispatchers, resources, TransferLockManager
 │   │   │   ├── data/                   # Repositories, local/network data sources, RustCoreDataSource
-│   │   │   ├── domain/                 # Models, repository interfaces, use cases
-│   │   │   ├── presentation/           # Compose screens (Send, Receive, Transfer, History, Settings)
+│   │   │   ├── domain/                 # Models, BottleneckFormatter, use cases
+│   │   │   ├── presentation/           # Expressive 4-tab Compose UI (Hub, Activity, Tune, Settings)
 │   │   │   └── service/                # TransferService (Foreground service with WakeLocks/WiFiLocks)
 │   │   ├── java/uniffi/                # Generated UniFFI Kotlin bindings
-│   │   └── jniLibs/                    # Pre-compiled aarch64 & x86_64 Rust .so binaries
+│   │   └── jniLibs/                    # Compiled arm64-v8a / multi-ABI Rust .so binaries
 │   └── tools/                          # Android build scripts
 ├── tools/
-│   └── phone-builder.ps1               # Snapdragon 8 Elite ADB build & test orchestrator
+│   ├── phone-builder.ps1               # Snapdragon 8 Elite ADB build & test orchestrator (Windows)
+│   └── phone-builder.sh                # Snapdragon 8 Elite ADB build & test orchestrator (Linux)
 └── docs/                               # Architecture blueprints, TRD, benchmark logs
 ```
 
@@ -213,14 +221,14 @@ The Android companion application is built with **Clean Architecture + MVI/MVVM*
 ```
 ┌─────────────────────────────────────────────────────────────┐
 │                    Presentation Layer                       │
-│    SendScreen │ ReceiveScreen │ TransferScreen │ History    │
-│            SettingsScreen (Benchmark & Calibration)         │
+│        Hub (Morphing Canvas) │ Activity (History)           │
+│           Tune (Benchmark/Calibrate) │ Settings             │
 ├─────────────────────────────────────────────────────────────┤
 │                    Foreground Service                       │
 │  TransferService ──► WakeLocks + Low-Latency WiFiLocks      │
 ├─────────────────────────────────────────────────────────────┤
 │                       Domain Layer                          │
-│   UseCases (Send, Receive, Hotspot, Discovery, Settings)    │
+│   Models, BottleneckFormatter, UseCases & State Stores      │
 ├─────────────────────────────────────────────────────────────┤
 │                        Data Layer                           │
 │  Repository Implementations │ Local Storage │ Network Probe │
@@ -232,108 +240,66 @@ The Android companion application is built with **Clean Architecture + MVI/MVVM*
 
 ### Main Tabs & Features
 
-1. **Send Screen (`SendScreen.kt`)**:
-   * **Quick Media Filters**: Instant one-tap access to *Photos*, *Videos*, *Audio*, *Documents*, *Folders*, and *Custom Files*.
-   * **Storage Access Framework (SAF)**: Full support for multi-file document selection (`OpenMultipleDocuments`) and entire directory trees (`OpenDocumentTree`).
-   * **Live Transfer Queue**: Dynamic list showing selected items, individual file sizes, and aggregate total payload size.
-   * **Recipient & Transport Configuration**: Target IP input, paired device list, Wi-Fi Hotspot pairing helper, and transport preference selection (*Auto Multipath*, *Combined*, *USB Only*, *Wi-Fi Direct Only*).
+1. **Hub (`HubScreen.kt`)**:
+   * **Morphing Canvas**: Seamlessly transitions across *Idle Send* (Select files / Folder / Ready to receive), *Queued Batch*, *Receive Listening* (`:9876` + 5 GHz SoftAp + `QrCodeDialog`), *Active Transfer* (live speed, proportional USB vs 5 GHz bar, Pause/Resume/Cancel), and *Verified Verdict* (avg/peak throughput + `BottleneckFormatter` 4-stage pipeline sheet).
+   * **Persistent Listening Pill & Mini-Bar**: Switching tabs (`Activity`, `Tune`, `Settings`) keeps `:9876` Receive armed and surfaces a live floating pill/progress mini-bar (`TurboBottomOverlay`); outgoing sends temporarily yield `:9876` and automatically re-arm afterward.
+   * **Storage Access Framework & Batch Queue**: Multi-file selection (`OpenMultipleDocuments`) and entire folder trees (`OpenDocumentTree`), with live peer discovery (`USB + 5 GHz`) and transport selector sheet (*Automatic*, *Combined*, *USB Only*, *Wi-Fi Direct Only*).
 
-2. **Receive Screen (`ReceiveScreen.kt`)**:
-   * **Continuous Listener**: One-tap background server listening on `:9876`.
-   * **Multi-Network Address Detection**: Live badges showing active IP endpoints:
-     * USB ADB Loopback: `127.0.0.1:9876`
-     * Wi-Fi Direct P2P: `192.168.49.1:9876`
-     * 5 GHz Local Hotspot: `192.168.43.1:9876`
-     * Local Wi-Fi Network IP
-   * **Animated Radar Reception Indicator**: Visual feedback when in active listening mode.
-   * **Integrated QR Code Pairing**: Generates an on-screen QR code encoding SSID, WPA2 passphrase, IP, and port for instant zero-config pairing with Windows.
-   * **Custom Destination Directory**: Select any storage path (default: `/sdcard/Download`).
+2. **Activity (`HistoryScreen.kt`)**:
+   * Sub-tabbed transfer ledger (*All*, *Resumable*, *Completed*) with direction, formatted size, duration, average throughput, one-tap resume for paused/failed sessions, and inline bottleneck/telemetry log sheets.
 
-3. **Transfer Screen (`TransferScreen.kt`)**:
-   * **Real-Time Speedometer & Gauges**: Live aggregate transfer speed in MB/s with dual-channel breakdown (USB speed vs. 5 GHz Wi-Fi speed).
-   * **Chunk Progress & Matrix**: Visual progress bar tracking completed chunks, in-flight chunks, and total chunk count.
-   * **Session Details**: Displays filename, file size, elapsed time, and calculated ETA.
-   * **Interactive Controls**: Instant *Pause*, *Resume*, and *Cancel* actions.
-   * **Completion Summary Card**: Post-transfer summary card with duration, average throughput, and quick dismiss.
+3. **Tune (`TuneScreen.kt`)**:
+   * **Saved Peer Profile Card**: Displays saved calibrated parameters (Wi-Fi streams, chunk size, window preset, expected speed) with one-tap clearing.
+   * **10-Step Calibration Sweep & Speed Test**: Runs synthetic benchmark runs or autonomous parameter calibration sweeps against a peer on `:9876`.
 
-4. **History Screen (`HistoryScreen.kt`)**:
-   * Chronological list of completed, failed, and paused transfers.
-   * Displays transfer direction (Sent/Received), formatted size, elapsed time, average throughput, and timestamp.
-   * Status badges and one-tap history clearing.
-
-5. **Settings Screen (`SettingsScreen.kt`)**:
-   * **Interactive Benchmark & Calibration Suite**:
-     * **Link Throughput Benchmark**: Runs synthetic payload benchmark against a connected Windows peer on `:9876`.
-     * **Automated 10-Step Parameter Calibration**: Initiates autonomous sweep over stream counts, chunk sizes, and window presets, complete with live step progress bars, stage indicators, and last-measured throughput.
-     * **Active Calibrated Profile Card**: Displays saved configuration for target peer (Wi-Fi streams, chunk size, window preset, expected speed) with one-tap profile clearing.
-   * **Device Identity**: Custom device name broadcasted to peers.
-   * **5 GHz Band Enforcement (`SoftApConfiguration`)**: Forces 802.11ac 5 GHz band for Local Hotspots on Android 11+ (API 30+).
+4. **Settings (`SettingsScreen.kt`)**:
+   * **Device Identity**: Custom device name broadcasted in protocol `Hello` handshakes.
+   * **Receive Destination & Auto-Stop**: Configurable save folder (default `/sdcard/Download`) and idle receive timeout.
+   * **5 GHz Band Enforcement (`SoftApConfiguration`)**: Prefers 802.11ac 5 GHz band for Local-Only Hotspots on Android 11+ (API 30+).
    * **High-Performance Lock Management (`TransferLockManager`)**: Acquires `FULL_LOW_LATENCY` / `FULL_HIGH_PERF` WifiLocks and partial WakeLocks during active transfers.
 
-6. **Foreground Background Service (`TransferService.kt`)**:
-   * Runs active transfers in a persistent foreground service with high-priority Android notification channels.
-   * Displays real-time progress bar, speed, and filename in notification tray.
-   * Exposes instant **Pause**, **Resume**, and **Cancel** action intents directly from lock screen and notification shade.
+5. **Foreground Background Service (`TransferService.kt`)**:
+   * Runs active transfers in a persistent foreground service with high-priority Android notification channels, real-time progress bar/speed, and instant **Pause**, **Resume**, and **Cancel** notification controls.
 
 ---
 
 ## <img src="docs/icons/terminal.svg" width="18" height="18" alt="" valign="middle" /> 2. Desktop Terminal UI (TUI)
 
-The Terminal User Interface is built with **Ratatui 0.28** and **Crossterm**, featuring a decoupled architecture with a non-blocking **250 ms asynchronous polling loop** matching the Rust `MetaActor` disk flush frequency.
+The Terminal User Interface is built with **Ratatui 0.28** and **Crossterm**, using a hairline whitespace design, non-blocking async discovery/transfer channels, adaptive 4-row half-block numerals (automatically collapsing below 28 terminal rows), and a configurable polling interval (`150 / 250 / 500 ms`, default `250 ms`).
 
 ```
-┌─────────────────────────────────────────────────────────────────────────────┐
-│   TurboTransfer TUI                                     [Mode: Multipath]   │
-├─────────────────────────────────────────────────────────────────────────────┤
-│  [1] Send Files        [3] Devices          [5] Benchmark                   │
-│  [2] Receive Mode      [4] Transfers        [6] Settings                    │
-├─────────────────────────────────────────────────────────────────────────────┤
-│                                                                             │
-│   Active Transfer: 4K_Video_Raw_Footage.mkv (12.80 GB)                      │
-│   Progress: [██████████████████████████████░░░░░░] 76.4%                    │
-│                                                                             │
-│   Aggregate Speed : 84.2 MB/s                                               │
-│   ├─ USB ADB  : 38.6 MB/s (127.0.0.1:9876)                                  │
-│   └─ 5GHz Wi-Fi   : 45.6 MB/s (192.168.43.1:9876, 3 bonded streams)         │
-│                                                                             │
-│   Chunks Completed: 153 / 200 (64 MiB/chunk) | In-Flight: 4 | Retries: 0    │
-│   Elapsed: 00:01:56 | ETA: 00:00:36                                         │
-│                                                                             │
-├─────────────────────────────────────────────────────────────────────────────┤
-│ [P] Pause | [R] Resume | [C] Cancel | [D] Details | [1-6] Tabs | [Q] Quit   │
-└─────────────────────────────────────────────────────────────────────────────┘
+  [1] Hub   [2] Activity   [3] Tune   [4] Settings      Linked to CPH2723 · USB + 5 GHz  Tuned
+───────────────────────────────────────────────────────────────────────────────────────────────
+  Moving 1 item · 12.80 GB                              200 / 200 chunks           ETA 00:00:36
+
+   ▄█▄  █▄█      ▄█
+   █▄█  ▄▄█  ▄  ▀▀█   MB/s                                      00:01:56 elapsed
+   ▀▄▀  █▄█  █  █▄▀
+
+  ███████████████████████████▓▓▓▓▓▓▓▓▓▓▓▓▓░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░   76.4%
+  USB   38.6 MB/s                                         5 GHz   45.6 MB/s
+
+  [P] Pause   [C] Cancel   [D] Engine details
+───────────────────────────────────────────────────────────────────────────────────────────────
+  [1-4] Tabs  [P] Pause  [C] Cancel  [D] Details  [Q] Quit
 ```
 
-### Complete 13-Screen Matrix
+### 4-Tab Workspace Matrix & Key Bindings
 
-| Screen | Identifier | Description | Key Navigation |
-|---|---|---|---|
-| **1** | `MainMenu` | Central dashboard hub with status and quick links | `1`–`6`, `Up`/`Down`, `Enter` |
-| **2** | `SendFiles` | Initiate file transfer (file browser or direct path) | `B` (Browse), `P` (Path), `Enter` |
-| **3** | `FileBrowser` | Interactive directory explorer with type-ahead search | `Up`/`Down`, `Enter` (Descend), `Backspace`/`Left` (Ascend), `Char` (Search) |
-| **4** | `DeviceSelection` | Select target peer from auto-discovered ADB/Wi-Fi devices | `Up`/`Down`, `R` (Refresh), `Enter` |
-| **5** | `TransportSelection` | Choose transport mode (*Auto*, *Combined*, *USB*, *Wi-Fi*) | `1`–`4`, `Up`/`Down`, `Enter` |
-| **6** | `TransferScreen` | Live cockpit showing gauges, dual-speed meters, and ETA | `P` (Pause), `R` (Resume), `C` (Cancel), `D` (Details) |
-| **7** | `TransferDetails` | Deep diagnostics: chunk matrix, error counters, socket state | `P` (Pause), `C` (Cancel), `Esc` (Back) |
-| **8** | `ReceiveFiles` | Receiver standby dashboard; auto-transitions on incoming stream | `S` (Settings), `Esc` (Back) |
-| **9** | `Devices` | Discovered devices manager with connection health | `Up`/`Down`, `R` (Refresh), `S` (Send), `Enter` |
-| **10** | `Transfers` | Tabbed transfer manager (*Current*, *Resumable*, *Completed*) | `Tab` / `Left`/`Right` (Switch tabs), `R` (Resume), `D` (Details), `C` (Cancel) |
-| **11** | `Benchmark` | Link throughput benchmark & 10-step parameter calibration suite | `Enter` (Run Benchmark), `C` (Calibrate), `X` (Cancel), `P` (Edit Peer), `S` (Cycle Size 100MB–1GB) |
-| **12** | `BenchmarkResults` | Benchmark/calibration scorecard with throughput metrics & saved config | `Esc` (Back to Benchmark), `M` / `Enter` (Main Menu) |
-| **13** | `Settings` | Modular configuration tabs (Transport, Storage) with persistent JSON storage | `Tab` / `Left`/`Right`, `Up`/`Down`, `Space`/`Enter` |
+| Tab / View | Description | Key Bindings |
+|---|---|---|
+| **`[1] Hub`** | Morphing primary workspace: Idle Ready, Send Queue, Armed Listen (`0.0.0.0:9876`), Live Transfer + `[D]` Engine Details, `✓ Verified` Verdict + `[B]` Pipeline Breakdown | `F` (Browse), `Enter`/`S` (Send), `R` (Toggle Listen), `H` (Hotspot), `P` (Peer), `T` (Transport), `X`/`C` (Remove/Clear), `Ctrl+V` / drag-drop paste |
+| **`FileBrowser`** | Full-pane file & directory picker launched from Hub (`[F]`) with type-ahead filter | `Up`/`Down`, `Enter`/`Right` (Open / Queue file), `Space` (Toggle recursive dir/file), `Backspace`/`Left` (Parent / Filter), `Tab`/`S`/`Esc` (Return to Hub) |
+| **`[2] Activity`** | Unified transfer history across *All · Resumable · Completed* sub-tabs + inline **Breakdown & Engine Logs Drawer** | `Up`/`Down` (Select row), `Left`/`Right`/`Tab` (Sub-tabs), `Enter` (Resume/Open), `B`/`D` (Inspector drawer) |
+| **`[3] Tune`** | Peer calibration profile (`Tuned for <Peer>`), live 10-step calibration runner, and Combined speed test | `C` (Calibrate), `B` (Benchmark), `M` (Size `100–1000 MB`), `P` (Edit Peer IP), `X` (Cancel), `Del` (Clear profile) |
+| **`[4] Settings`** | Persistent configuration stored in `settings.json` (`Device Name`, `Download Folder`, `Default Transport`, `Wi-Fi Direct Band`, `Poll Interval`) | `Up`/`Down`, `Enter`/`Space` (Edit/Cycle), `Esc` (Cancel edit) |
 
-### Global TUI Shortcuts
+### CLI Arguments & Terminal Ergonomics
 
-* **`1` – `6`**: Jump directly to Main Menu screens (*Send*, *Receive*, *Devices*, *Transfers*, *Benchmark*, *Settings*).
-* **`Up` / `Down` (or `k` / `j`)**: Navigate lists and menus.
-* **`Enter` / `Right`**: Select item, descend into directory, confirm prompt.
-* **`Backspace` / `Left`**: Ascend to parent directory, navigate back.
-* **`P`**: Pause active transfer (flushes pending chunks and updates `meta.json`).
-* **`R`**: Resume active or selected interrupted transfer (reads `meta.json` bitset).
-* **`C`**: Cancel active transfer (or run calibration on Benchmark screen).
-* **`D`**: Open in-depth transfer diagnostics and chunk matrix.
-* **`Esc` / `Q`**: Back / Cleanly exit with guaranteed terminal restoration.
-* **`Ctrl + C`**: Safe emergency exit with terminal raw mode rollback.
+* **`turbotransfer-tui [PATHS...]`**: Pre-populates the Hub send queue from positional file or directory paths.
+* **`-r`, `--receive`**: Launches Hub immediately armed in persistent Receive Mode (`0.0.0.0:9876`, kept active across tabs `1–4`).
+* **Drag-and-Drop / Bracketed Paste**: Dropping or pasting quoted/newline-separated paths onto Hub appends valid files directly to the send queue.
+* **Global Keys**: `1`–`4` (Switch tabs), `Q` / `Ctrl+C` (Clean exit restoring terminal raw mode, cursor, and ADB tunnels).
 
 ---
 
@@ -489,6 +455,8 @@ Each completed, paused, or failed transfer automatically generates both structur
 * **Windows PC**:
   * Directory: `%APPDATA%\turbotransfer\logs\` (`C:\Users\<user>\AppData\Roaming\turbotransfer\logs\`)
   * Files: `<transfer_id>.json` and `<transfer_id>.log`
+* **Linux Host**:
+  * Directory: `$TURBOTRANSFER_DATA_DIR/logs/` (defaults to `/tmp/turbotransfer/logs/`)
 * **Android Device**:
   * **Public File Manager Path**: **`Internal Storage > Download > TurboTransfer > logs`**
   * Also accessible via internal app directory `<app_files>/turbotransfer/logs/`
@@ -503,9 +471,9 @@ Each completed, paused, or failed transfer automatically generates both structur
 
 ### 1. Prerequisites
 
-* **Windows Host**:
-  * [Rust 1.75+](https://rustup.rs/) (Target: `x86_64-pc-windows-msvc`).
-  * Android SDK Platform-Tools (`adb.exe` in `PATH`).
+* **Desktop Host (Windows / Linux)**:
+  * [Rust 1.75+](https://rustup.rs/) (`x86_64-pc-windows-msvc` or `x86_64-unknown-linux-gnu`).
+  * Android SDK Platform-Tools (`adb` / `adb.exe` in `PATH`).
 * **Android Development**:
   * Android Studio Hedgehog+ or Gradle 8.13+ (JDK 17).
   * Android NDK `r26` or later (`26.3.11579264`).
@@ -520,37 +488,47 @@ Each completed, paused, or failed transfer automatically generates both structur
 
 To compile both the interactive Ratatui TUI and the CLI tool in release mode:
 
-```powershell
-# Build entire desktop workspace
+```bash
+# Build interactive TUI release binary
+cargo build --release -p turbotransfer-tui
+
+# Or build entire desktop workspace (TUI + CLI)
 cargo build --release --workspace
 
 # Compiled output binaries:
-# - target/release/turbo.exe     (CLI binary)
-# - target/release/tui.exe       (Interactive Ratatui TUI)
+# - target/release/tui     (or target/release/tui.exe on Windows)
+# - target/release/turbo   (or target/release/turbo.exe on Windows)
 ```
 
 To run the TUI immediately:
-```powershell
-.\target\release\tui.exe
+```bash
+# Start Hub (optionally pre-queue files/folders, or add -r to start armed in Receive mode)
+./target/release/tui
+./target/release/tui -r
+./target/release/tui ./path/to/file_or_dir
 ```
 
 ---
 
 ### 3. Building Android Companion App
 
-#### Option A: Fast Native Build on Connected Phone (Recommended - 2.1s)
-If developing with a connected Snapdragon / ARM64 Android device, offload native compilation directly to the phone cores using the ADB bridge script:
+#### Option A: Fast Native Build on Connected Phone (Recommended)
+If developing with a connected Snapdragon / ARM64 Android device, offload native compilation directly to the phone cores using the ADB bridge script (`tools/phone-builder.sh` on Linux, `tools/phone-builder.ps1` on Windows):
+
+```bash
+# Linux: compile core natively on phone, sync jniLibs + Kotlin bindings
+bash tools/phone-builder.sh build-core
+
+# Linux: full build, APK assemble, install & launch
+bash tools/phone-builder.sh deploy
+```
 
 ```powershell
-# Compiles core library natively on phone Oryon cores, generates UniFFI Kotlin bindings,
-# and automatically downloads libturbotransfer_core.so + turbotransfer_core.kt
-powershell -ExecutionPolicy Bypass -File .\tools\phone-builder.ps1 build-core
-
-# Full end-to-end deploy (compiles core, builds APK, installs & launches app)
+# Windows: build & deploy to connected phone
 powershell -ExecutionPolicy Bypass -File .\tools\phone-builder.ps1 deploy
 ```
 
-> **Pro-Tip (Parallel Builds)**: When modifying both desktop and Android code, run `powershell -ExecutionPolicy Bypass -File .\tools\phone-builder.ps1 deploy` and `cargo build --release -p turbotransfer-tui` concurrently in separate terminals.
+> **Pro-Tip (Parallel Builds)**: When modifying both desktop and Android code, run `phone-builder` `deploy` and `cargo build --release -p turbotransfer-tui` concurrently in parallel.
 
 #### Option B: Host PC Cross-Compilation via Android NDK
 ```powershell
@@ -579,19 +557,14 @@ cd android
 
 ## <img src="docs/icons/cable.svg" width="18" height="18" alt="" valign="middle" /> Connection & Transfer Scenarios
 
-### Scenario A: USB Only (ADB Reverse Tunnel)
+### Scenario A: USB Only (ADB Tunnel)
 *Best for ultra-stable wired transfers with zero wireless setup.*
 
-1. Connect Android phone to PC via USB / USB-C cable.
-2. Enable **USB Debugging** on the phone.
-3. Open **TurboTransfer** on Android $\rightarrow$ Tap **Receive** tab $\rightarrow$ Tap **Enter Receive Mode** (listens on `127.0.0.1:9876`).
-4. On Windows:
-   ```powershell
-   # ADB tunnel is configured automatically by TUI/Core, or manually via:
-   adb reverse tcp:9876 tcp:9876
-   
-   # Send file via CLI or TUI
-   turbo send "C:\Videos\footage.mkv" --transport usb
+1. Connect Android phone to PC via USB / USB-C cable with **USB Debugging** enabled.
+2. **Android -> PC**: Press `[R]` (`Listen`, or launch `tui -r`) on the PC TUI Hub (or tap **Ready to receive** on Android when receiving from PC — TUI also auto-triggers Android Receive when connected over ADB).
+3. Or send directly from CLI:
+   ```bash
+   turbo send "./footage.mkv" --transport usb
    ```
 
 ---
@@ -599,12 +572,10 @@ cd android
 ### Scenario B: 5 GHz Wi-Fi Direct / Local Hotspot
 *Best for fast wireless transfers without routers, local Wi-Fi networks, or internet.*
 
-1. Open **TurboTransfer** on Android $\rightarrow$ Tap **Receive** tab.
-2. Tap **Start 5 GHz Hotspot** $\rightarrow$ A QR code dialog appears on the phone.
-3. Connect Windows PC to the displayed hotspot SSID with the provided passphrase.
-4. On Windows, launch `tui.exe` or run:
-   ```powershell
-   turbo send "C:\Videos\footage.mkv" --address 192.168.43.1:9876 --transport wifi-direct
+1. When USB control (`:9875`) is connected, press **`[H] Connect Hotspot`** on the TUI Hub to pull Android's 5 GHz Local-Only Hotspot credentials and associate automatically.
+2. Or open **TurboTransfer** on Android $\rightarrow$ **Hub** $\rightarrow$ **Ready to receive**, scan the hotspot QR / enter credentials on desktop, and send via TUI or CLI:
+   ```bash
+   turbo send "./footage.mkv" --address 192.168.43.1:9876 --transport wifi-direct
    ```
 
 ---
@@ -612,22 +583,21 @@ cd android
 ### Scenario C: Dual-Channel Multipath Bonding (USB + 5 GHz Wi-Fi)
 *Maximizes throughput by bonding USB and 5 GHz Wi-Fi concurrently.*
 
-1. Connect phone via USB cable and start Local Hotspot on phone.
-2. Connect PC to the phone's 5 GHz Hotspot.
-3. Open **TurboTransfer** on Android $\rightarrow$ **Receive** tab $\rightarrow$ **Enter Receive Mode**.
-4. On Windows, launch `tui.exe` $\rightarrow$ Select file $\rightarrow$ Select **Auto (Multipath)** transport mode.
-5. The scheduler dynamically balances chunks across both physical links simultaneously.
+1. Connect phone via USB cable and associate the PC with the phone's 5 GHz hotspot (`[H]` on TUI Hub) or shared 5 GHz LAN.
+2. On the receiving side (Android **Ready to receive** or TUI **`[R]` Listen**), open the peer sender with **Automatic** (default) or **Combined** transport mode.
+3. The scheduler dynamically balances chunks across both physical links simultaneously.
 
 ---
 
 ## <img src="docs/icons/settings.svg" width="18" height="18" alt="" valign="middle" /> Configuration (`settings.json`)
 
-TUI and CLI configurations are stored in `%APPDATA%\turbotransfer\settings.json` (Windows) or `~/.config/turbotransfer/settings.json` (Linux/macOS):
+TUI and CLI configurations are stored in `%APPDATA%\turbotransfer\settings.json` (Windows) or `$TURBOTRANSFER_DATA_DIR/settings.json` (defaulting to `/tmp/turbotransfer/settings.json` on Linux):
 
 ```json
 {
+  "device_name": "workstation",
   "transport_pref": "Automatic",
-  "download_dir": "C:\\Users\\user\\Downloads",
+  "download_dir": "./downloads",
   "p2p_band": "5 GHz (Primary)",
   "poll_interval_ms": 250
 }
@@ -637,41 +607,46 @@ TUI and CLI configurations are stored in `%APPDATA%\turbotransfer\settings.json`
 
 | Field | Type | Default | Description |
 |---|---|---|---|
+| `device_name` | String | System hostname | Advertised local peer name in protocol `Hello` handshakes |
 | `transport_pref` | String | `"Automatic"` | Default transport mode (`Automatic`, `Combined`, `USB only`, `Wi-Fi Direct only`) |
-| `download_dir` | String | System default | Default directory for saving received files |
+| `download_dir` | String | `./downloads` | Default directory for saving incoming files (`~` expansion supported) |
 | `p2p_band` | String | `"5 GHz (Primary)"` | Wireless band preference (`5 GHz (Primary)`, `2.4 GHz (Fallback)`) |
-| `poll_interval_ms` | Integer | `250` | Progress polling and `MetaActor` flush frequency |
+| `poll_interval_ms` | Integer | `250` | Progress polling interval (`150`, `250`, or `500 ms`) |
 
 ---
 
 ## <img src="docs/icons/flask.svg" width="18" height="18" alt="" valign="middle" /> Automated Testing Suite
 
-TurboTransfer features a comprehensive test suite of **92 automated unit, integration, and simulation tests** spanning 14 test suites across the workspace:
+TurboTransfer includes **116 active automated tests** across Rust core, TUI, and Android JVM unit suites (plus 8 ignored hardware/live tests):
 
-```powershell
-# Run all workspace unit and integration tests
-cargo test --workspace
+```bash
+# Lightweight TUI unit & Ratatui TestBackend tests
+cargo test -p turbotransfer-tui
 
-# Or offload to connected Snapdragon 8 Elite device (0.22s - 2.6s execution)
-powershell -ExecutionPolicy Bypass -File .\tools\phone-builder.ps1 test -Package turbotransfer-core
+# Offload core unit & integration tests to connected Snapdragon 8 Elite phone
+bash tools/phone-builder.sh test turbotransfer-core
+
+# Android JVM unit tests
+(cd android && ./gradlew testDebugUnitTest)
 ```
 
-### Verified Test Matrix (92 Tests)
+### Verified Test Matrix
 
-* **`actor_tests` (5 tests)**: Single-writer `MetaActor` range coalescing, batching flush thresholds, non-Tokio pause/cancel thread safety, and crash recovery.
-* **`benchmark_tests` (10 tests)**: End-to-end loopback benchmark runs, 10-step calibration sweep, config store save/get/clear, ephemeral file lifecycle, and backward wire compatibility.
-* **`chunk_benchmark_tests` (2 tests)**: Memory allocation bounds across chunk sizing and multi-channel configuration benchmarking.
+* **`turbotransfer-core` lib unit tests (22 passed, 1 ignored)**: Checksums (`xxHash64`, `CRC32c` combine), registry, ADB device parser, USB loopback `Hello` probe stubs, storage sanitization/preallocation, Wi-Fi Direct framing/heartbeat, and microsecond telemetry bottleneck classification.
+* **`actor_tests` (6 tests)**: Single-writer `MetaActor` range coalescing, batching flush thresholds, non-Tokio pause/cancel thread safety, and crash recovery.
+* **`benchmark_tests` (11 passed, 2 ignored)**: End-to-end loopback benchmark runs, 10-step calibration sweep, config store save/get/clear, ephemeral file lifecycle, and backward wire compatibility.
+* **`chunk_benchmark_tests` (1 test)**: Multi-channel configuration throughput modeling.
 * **`chunk_tests` (9 tests)**: Chunk boundary math (exact multiple, single-byte, remainder, zero-byte), xxHash64 & CRC32c reference vectors, manifest generation.
-* **`cold_resume_tests` (3 tests)**: Process crash simulation mid-transfer with 100% byte-for-byte CRC32c integrity verification and live MetaActor auto-persistence.
+* **`cold_resume_tests` (3 tests)**: Process crash simulation mid-transfer with byte-for-byte CRC32c verification and live `MetaActor` auto-persistence.
 * **`direct_cli_tcp_tests` (2 tests)**: Sequential multi-file transfers and loopback CLI transfer socket validation.
-* **`multipath_tests` (5 tests)**: Single transport drop resilience, duplicate ACK idempotence, chunk NACK requeue/retry, and out-of-order chunk assembly.
 * **`protocol_tests` (5 tests)**: Wire framing, length prefix validation, message serialization roundtrips, malformed frame protection, and legacy ACK compatibility.
 * **`scheduler_simulation_tests` (9 tests)**: AIMD window controller dynamics, asymmetric throughput distribution, transient latency recovery, channel count scaling, and completion prediction.
-* **`speed_optimization_tests` (7 tests)**: 4x channel bonding, $O(1)$ GF(2) receiver out-of-order checksum finalization, duplicate chunk CRC table retention, storage prefetching, and vectored I/O integrity.
+* **`speed_optimization_tests` (8 tests)**: 4x channel bonding, $O(1)$ GF(2) receiver out-of-order checksum finalization, duplicate chunk CRC table retention, storage prefetching, and vectored I/O integrity.
 * **`stateless_data_path_tests` (3 tests)**: Chunk corruption NACK and retry, idempotent duplicate chunks, and end-to-end data pipeline verification.
-* **`tcp_transport_tests` (4 tests)**: Direct frame exchanges, bidirectional transfers, disconnect handling, and wildcard binding.
-* **`tui_tests` (6 tests)**: Full 15-screen reachability audit, keyboard event navigation, file browser parent/child traversal, and settings JSON roundtrip serialization.
-* **`usb_live_test` & `wifi_direct_live_test` (2 tests)**: End-to-end live hardware communication over physical USB ADB tunnels and Wi-Fi Direct interfaces.
+* **`tcp_transport_tests` (5 tests)**: Direct frame exchanges, endpoint normalization, bidirectional transfers, disconnect handling, and wildcard binding.
+* **`turbotransfer-tui` unit & UI tests (20 tests)**: 4-tab navigation & overlays, CLI positional args & bracketed-paste path parsing, adaptive 4-row half-block numerals vs compact `< 28`-row fallback, proportional split-bar failover rendering, Activity cursor clamping, bottleneck parity, and settings roundtrip persistence.
+* **`android` JVM unit tests (12 tests)**: `BottleneckFormatterTest` (3), `SendViewModelTest` (5), `ReceiveViewModelTest` (2), and `UniFfiTcpTest` (2).
+* **Live hardware suites (`usb_live_test`, `wifi_direct_live_test`, `hotspot_autoconnect_live_test` + 3 live unit tests — 8 ignored)**: Ignored by default for on-device hardware verification.
 
 ---
 

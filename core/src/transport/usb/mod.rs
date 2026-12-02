@@ -105,4 +105,44 @@ emulator-5554	offline transport_id:2
         assert!(res.is_err());
         assert_eq!(transport.status(), TransportStatus::Failed);
     }
+
+    #[test]
+    fn test_probe_loopback_hello_rejects_immediate_eof_forward_stub() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let jh = std::thread::spawn(move || {
+            if let Ok((stream, _)) = listener.accept() {
+                drop(stream);
+            }
+        });
+        assert!(!probe_loopback_hello_sync(port));
+        jh.join().unwrap();
+    }
+
+    #[test]
+    fn test_probe_loopback_hello_accepts_hello_responder() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let jh = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut len_buf = [0u8; 4];
+                if stream.read_exact(&mut len_buf).is_ok() {
+                    let len = u32::from_le_bytes(len_buf) as usize;
+                    let mut buf = vec![0u8; len];
+                    let _ = stream.read_exact(&mut buf);
+                }
+                let reply = Message::Hello(HelloData {
+                    device_id: Uuid::new_v4(),
+                    device_name: "AndroidPeer".to_string(),
+                    protocol_version: crate::protocol::CURRENT_PROTOCOL_VERSION,
+                });
+                let frame = crate::protocol::encode_frame(&reply).unwrap();
+                let _ = stream.write_all(&frame);
+                let _ = stream.flush();
+            }
+        });
+        assert!(probe_loopback_hello_sync(port));
+        jh.join().unwrap();
+    }
 }

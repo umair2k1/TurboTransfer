@@ -10,8 +10,8 @@ android {
     namespace = "com.turbotransfer"
     compileSdk = 34
 
-    val appVersionName = project.findProperty("versionName") as? String ?: "0.2.7"
-    val appVersionCode = (project.findProperty("versionCode") as? String)?.toIntOrNull() ?: 15
+    val appVersionName = project.findProperty("versionName") as? String ?: "0.2.8"
+    val appVersionCode = (project.findProperty("versionCode") as? String)?.toIntOrNull() ?: 16
 
     defaultConfig {
         applicationId = "com.turbotransfer"

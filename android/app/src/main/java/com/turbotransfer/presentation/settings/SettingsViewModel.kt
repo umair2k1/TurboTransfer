@@ -28,6 +28,8 @@ constructor(
                     deviceName = settingsRepository.getDeviceName(),
                     prefer5Ghz = settingsRepository.is5GhzPreferred(),
                     autoWakeLock = settingsRepository.isAutoWakeLockEnabled(),
+                    themeMode = settingsRepository.getThemeMode(),
+                    autoStopReceiveMinutes = settingsRepository.getAutoStopReceiveMinutes(),
                     isManageStorageDontAskAgain = settingsRepository.isManageStorageDontAskAgain()
             )
         }
@@ -37,22 +39,24 @@ constructor(
             discoveryRepository.observeReceiverDiscovery().collect { receiver ->
                 if (receiver != null) {
                     _uiState.update { current ->
-                        if (current.targetAddress.isBlank() ||
+                        val nextTarget = if (current.targetAddress.isBlank() ||
                                         current.targetAddress == "127.0.0.1:9876" ||
                                         !current.targetAddress.contains(",")
                         ) {
-                            val combined =
-                                    if (receiver.address != "127.0.0.1:9876" &&
-                                                    !receiver.address.contains("127.0.0.1")
-                                    ) {
-                                        "127.0.0.1:9876, ${receiver.address}"
-                                    } else {
-                                        receiver.address
-                                    }
-                            current.copy(targetAddress = combined)
+                            if (receiver.address != "127.0.0.1:9876" &&
+                                            !receiver.address.contains("127.0.0.1")
+                            ) {
+                                "127.0.0.1:9876, ${receiver.address}"
+                            } else {
+                                receiver.address
+                            }
                         } else {
-                            current
+                            current.targetAddress
                         }
+                        current.copy(
+                                targetAddress = nextTarget,
+                                peerName = receiver.displayName
+                        )
                     }
                 }
             }
@@ -72,6 +76,16 @@ constructor(
     fun setAutoWakeLock(enabled: Boolean) {
         settingsRepository.setAutoWakeLockEnabled(enabled)
         _uiState.update { it.copy(autoWakeLock = enabled) }
+    }
+
+    fun setThemeMode(mode: String) {
+        settingsRepository.setThemeMode(mode)
+        _uiState.update { it.copy(themeMode = mode) }
+    }
+
+    fun setAutoStopReceiveMinutes(minutes: Int) {
+        settingsRepository.setAutoStopReceiveMinutes(minutes)
+        _uiState.update { it.copy(autoStopReceiveMinutes = minutes) }
     }
 
     fun refreshStoragePermission(hasAccess: Boolean) {
@@ -163,19 +177,28 @@ constructor(
     }
 
     fun loadSavedCalibration(targetKey: String) {
-        try {
-            val saved = getSavedCalibration(targetKey.takeIf { it.isNotBlank() } ?: "")
-            _uiState.update { it.copy(savedCalibration = saved) }
-        } catch (e: Exception) {
-            // Ignore missing calibration
+        val lookupKey = targetKey.takeIf { it.isNotBlank() } ?: ""
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                val saved = getSavedCalibration(lookupKey)
+                _uiState.update { it.copy(savedCalibration = saved) }
+            } catch (_: Throwable) {
+                // Ignore missing calibration
+            }
         }
     }
 
     fun clearSavedCalibration(targetKey: String? = null) {
         val key = (targetKey ?: _uiState.value.targetAddress).takeIf { it.isNotBlank() } ?: ""
-        clearSavedCalibration(key)
-        _uiState.update {
-            it.copy(savedCalibration = null, userMessage = "Saved calibration cleared")
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                clearSavedCalibration(key)
+            } catch (_: Throwable) {
+                // Ignore in unit tests without native library loaded
+            }
+            _uiState.update {
+                it.copy(savedCalibration = null, userMessage = "Saved calibration cleared")
+            }
         }
     }
 

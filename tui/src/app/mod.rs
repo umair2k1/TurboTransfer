@@ -6,49 +6,85 @@ pub use state::*;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use turbotransfer_core::manifest::{TransferRole, TransferStatus};
+    use turbotransfer_core::transfer::TransferSummary;
     use uuid::Uuid;
 
     #[test]
-    fn test_screens_reachable() {
+    fn test_four_workspaces_and_file_browser_reachable() {
         let mut app = AppState::new();
         let screens = [
-            Screen::MainMenu,
-            Screen::SendFiles,
-            Screen::FileBrowser,
-            Screen::DeviceSelection,
-            Screen::TransportSelection,
-            Screen::TransferScreen,
-            Screen::TransferDetails,
-            Screen::ReceiveFiles,
-            Screen::Devices,
-            Screen::Transfers,
-            Screen::Benchmark,
-            Screen::BenchmarkResults,
+            Screen::Hub,
+            Screen::Activity,
+            Screen::Tune,
             Screen::Settings,
+            Screen::FileBrowser,
         ];
 
         for &screen in &screens {
-            app.current_screen = screen;
+            app.navigate_to(screen);
             assert_eq!(app.current_screen, screen);
         }
     }
 
     #[test]
-    fn test_navigation_state_transitions() {
+    fn test_receive_persists_across_tab_switches() {
         let mut app = AppState::new();
-        assert_eq!(app.current_screen, Screen::MainMenu);
+        app.receive_armed = true;
+
+        app.navigate_to(Screen::Activity);
+        assert!(app.receive_armed);
+
+        app.navigate_to(Screen::Tune);
+        assert!(app.receive_armed);
 
         app.navigate_to(Screen::Settings);
-        assert_eq!(app.current_screen, Screen::Settings);
+        assert!(app.receive_armed);
 
-        app.next_settings_tab();
-        assert_eq!(app.settings_tab, SettingsTab::Storage);
+        app.navigate_to(Screen::Hub);
+        assert!(app.receive_armed);
+    }
 
-        app.on_back();
-        assert_eq!(app.current_screen, Screen::MainMenu);
+    #[test]
+    fn test_activity_cursor_clamping_across_sub_tabs() {
+        let mut app = AppState::new();
+        app.cached_transfers = vec![
+            TransferSummary {
+                transfer_id: Uuid::new_v4(),
+                file_name: "a.bin".to_string(),
+                file_size: 1024,
+                status: TransferStatus::Paused,
+                role: TransferRole::Sender,
+            },
+            TransferSummary {
+                transfer_id: Uuid::new_v4(),
+                file_name: "b.bin".to_string(),
+                file_size: 2048,
+                status: TransferStatus::Completed,
+                role: TransferRole::Receiver,
+            },
+            TransferSummary {
+                transfer_id: Uuid::new_v4(),
+                file_name: "c.bin".to_string(),
+                file_size: 4096,
+                status: TransferStatus::Completed,
+                role: TransferRole::Sender,
+            },
+        ];
 
-        app.on_back();
-        assert!(!app.running);
+        assert_eq!(app.filtered_activity_transfers().len(), 3);
+        app.selected_transfer_index = 2;
+        app.next_activity_tab(); // Resumable (1 item)
+        assert_eq!(app.activity_tab, ActivityTab::Resumable);
+        assert_eq!(app.filtered_activity_transfers().len(), 1);
+        assert_eq!(app.selected_transfer_index, 0);
+
+        app.next_activity_tab(); // Completed (2 items)
+        assert_eq!(app.activity_tab, ActivityTab::Completed);
+        assert_eq!(app.filtered_activity_transfers().len(), 2);
+        app.selected_transfer_index = 5;
+        app.clamp_activity_selection();
+        assert_eq!(app.selected_transfer_index, 1);
     }
 
     #[tokio::test]
@@ -59,9 +95,6 @@ mod tests {
 
         app.pause_active();
         assert!(app.status_message.as_ref().unwrap().contains("paused"));
-
-        app.resume_active();
-        assert_eq!(app.current_screen, Screen::TransferScreen);
 
         app.cancel_active();
         assert_eq!(app.active_transfer_id, None);
@@ -83,7 +116,6 @@ mod tests {
         assert_eq!(app.browser_entries.len(), 1);
         assert_eq!(app.browser_selected_index, 0);
 
-        // Navigate into sub_dir
         app.browser_selected_index = 1;
         let selected_path = app.browser_entries[0].clone();
         assert!(selected_path.is_dir());
@@ -94,7 +126,6 @@ mod tests {
         assert_eq!(app.browser_entries[0].file_name().unwrap(), "hello.txt");
         assert_eq!(app.browser_selected_index, 0);
 
-        // Navigate back to parent
         let parent = app.browser_current_dir.parent().unwrap().to_path_buf();
         app.browser_current_dir = parent;
         app.refresh_browser_entries();

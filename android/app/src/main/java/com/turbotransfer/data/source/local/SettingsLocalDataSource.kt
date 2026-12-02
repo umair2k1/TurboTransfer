@@ -19,6 +19,8 @@ class SettingsLocalDataSource @Inject constructor(
     private val keyDestDir = "dest_dir"
     private val keyAutoAcceptTransfers = "auto_accept_transfers"
     private val keyManageStorageDontAskAgain = "manage_storage_dont_ask_again"
+    private val keyThemeMode = "theme_mode"
+    private val keyAutoStopReceiveMinutes = "auto_stop_receive_minutes"
 
     private val prefs: SharedPreferences by lazy {
         context.getSharedPreferences(prefsName, Context.MODE_PRIVATE)
@@ -73,5 +75,21 @@ class SettingsLocalDataSource @Inject constructor(
 
     fun setManageStorageDontAskAgain(dontAsk: Boolean) {
         prefs.edit().putBoolean(keyManageStorageDontAskAgain, dontAsk).apply()
+    }
+
+    fun getThemeMode(): String {
+        return prefs.getString(keyThemeMode, "system") ?: "system"
+    }
+
+    fun setThemeMode(mode: String) {
+        prefs.edit().putString(keyThemeMode, mode).apply()
+    }
+
+    fun getAutoStopReceiveMinutes(): Int {
+        return prefs.getInt(keyAutoStopReceiveMinutes, 0)
+    }
+
+    fun setAutoStopReceiveMinutes(minutes: Int) {
+        prefs.edit().putInt(keyAutoStopReceiveMinutes, minutes).apply()
     }
 }

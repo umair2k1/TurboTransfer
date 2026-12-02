@@ -17,6 +17,9 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.*
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import uniffi.turbotransfer_core.FfiTransportPreference
+import uniffi.turbotransfer_core.getSavedCalibration
 
 @HiltViewModel
 class SendViewModel
@@ -31,11 +34,34 @@ constructor(
     val uiState: StateFlow<SendUiState> = _uiState.asStateFlow()
 
     private var batchTransferJob: Job? = null
+    private var lastCalibrationAddress: String? = null
 
     init {
         // Observe receiver discovery
         viewModelScope.launch {
             discoveryRepository.observeReceiverDiscovery().collect { receiver ->
+                if (receiver != null) {
+                    transferRepository.setActivePeerName(receiver.displayName)
+                }
+                val cal = if (receiver != null) {
+                    val primaryKey = receiver.address.split(",").firstOrNull()?.substringBefore("#")?.trim().orEmpty()
+                    if (primaryKey == lastCalibrationAddress && _uiState.value.savedCalibration != null) {
+                        _uiState.value.savedCalibration
+                    } else {
+                        lastCalibrationAddress = primaryKey
+                        withContext(Dispatchers.IO) {
+                            try {
+                                getSavedCalibration(primaryKey)
+                                    ?: getSavedCalibration(receiver.address)
+                                    ?: getSavedCalibration("")
+                            } catch (_: Throwable) {
+                                null
+                            }
+                        }
+                    }
+                } else {
+                    null
+                }
                 _uiState.update { current ->
                     val updatedAddress =
                             if (receiver != null &&
@@ -47,8 +73,19 @@ constructor(
                             } else {
                                 current.customAddress
                             }
-                    current.copy(discoveredReceiver = receiver, customAddress = updatedAddress)
+                    current.copy(
+                            discoveredReceiver = receiver,
+                            customAddress = updatedAddress,
+                            savedCalibration = cal
+                    )
                 }
+            }
+        }
+
+        // Observe transport preference
+        viewModelScope.launch {
+            transferRepository.transportPrefFlow.collect { pref ->
+                _uiState.update { it.copy(transportPref = pref) }
             }
         }
 
@@ -143,6 +180,18 @@ constructor(
         _uiState.update { it.copy(showQrDialog = show) }
     }
 
+    fun setShowConnectionSheet(show: Boolean) {
+        _uiState.update { it.copy(showConnectionSheet = show) }
+    }
+
+    fun setHubReceiveFlippedToSend(flipped: Boolean) {
+        _uiState.update { it.copy(hubReceiveFlippedToSend = flipped) }
+    }
+
+    fun setTransportPreference(pref: FfiTransportPreference) {
+        transferRepository.setTransportPreference(pref)
+    }
+
     fun toggleHotspot() {
         val active = _uiState.value.hotspotState.isActive
         if (!active) {
@@ -164,79 +213,86 @@ constructor(
             _uiState.update { it.copy(userMessage = "Please select at least one file to send") }
             return
         }
+        if (_uiState.value.isQueueRunning || batchTransferJob?.isActive == true) {
+            return
+        }
 
-        batchTransferJob?.cancel()
+        val fullBatch = queue.toList()
+        transferRepository.setBatchQueue(fullBatch)
+        _uiState.update { it.copy(isQueueRunning = true, currentQueueIndex = 0) }
+        onTransferStarted()
+
         batchTransferJob =
                 viewModelScope.launch {
-                    val fullBatch = queue.toList()
-                    transferRepository.setBatchQueue(fullBatch)
-                    _uiState.update { it.copy(isQueueRunning = true, currentQueueIndex = 0) }
-                    onTransferStarted()
+                    try {
+                        while (_uiState.value.transferQueue.isNotEmpty()) {
+                            val item = _uiState.value.transferQueue.first()
+                            val currentIndex =
+                                    fullBatch.indexOfFirst { it.path == item.path }.coerceAtLeast(0)
+                            _uiState.update { it.copy(currentQueueIndex = currentIndex) }
+                            transferRepository.updateCurrentQueueIndex(currentIndex)
+                            val res =
+                                    transferRepository.startTransfer(
+                                            item.path,
+                                            targetAddress,
+                                            item.displayName
+                                    )
+                            when (res) {
+                                is Resource.Success -> {
+                                    val transferId = res.data
+                                    // Await terminal status for this specific item before proceeding to
+                                    // the next
+                                    val terminalProgress =
+                                            transferRepository.observeTransferProgress(transferId)
+                                                    .firstOrNull { progress ->
+                                                        progress != null &&
+                                                                (progress.status ==
+                                                                        TransferStatus.COMPLETED ||
+                                                                        progress.status ==
+                                                                                TransferStatus.FAILED ||
+                                                                        progress.status ==
+                                                                                TransferStatus
+                                                                                        .CANCELLED)
+                                                    }
 
-                    while (_uiState.value.transferQueue.isNotEmpty()) {
-                        val item = _uiState.value.transferQueue.first()
-                        val currentIndex =
-                                fullBatch.indexOfFirst { it.path == item.path }.coerceAtLeast(0)
-                        _uiState.update { it.copy(currentQueueIndex = currentIndex) }
-                        transferRepository.updateCurrentQueueIndex(currentIndex)
-                        val res =
-                                transferRepository.startTransfer(
-                                        item.path,
-                                        targetAddress,
-                                        item.displayName
-                                )
-                        when (res) {
-                            is Resource.Success -> {
-                                val transferId = res.data
-                                // Await terminal status for this specific item before proceeding to
-                                // the next
-                                val terminalProgress =
-                                        transferRepository.observeTransferProgress(transferId)
-                                                .firstOrNull { progress ->
-                                                    progress != null &&
-                                                            (progress.status ==
-                                                                    TransferStatus.COMPLETED ||
-                                                                    progress.status ==
-                                                                            TransferStatus.FAILED ||
-                                                                    progress.status ==
-                                                                            TransferStatus
-                                                                                    .CANCELLED)
-                                                }
+                                    if (terminalProgress == null ||
+                                                    terminalProgress.status != TransferStatus.COMPLETED
+                                    ) {
+                                        _uiState.update {
+                                            it.copy(
+                                                    isQueueRunning = false,
+                                                    userMessage =
+                                                            "Transfer stopped or failed for ${item.displayName}"
+                                            )
+                                        }
+                                        return@launch
+                                    }
 
-                                if (terminalProgress == null ||
-                                                terminalProgress.status != TransferStatus.COMPLETED
-                                ) {
+                                    removeFileFromQueue(item)
+                                    // If stopped or cancelled, exit loop
+                                    if (!_uiState.value.isQueueRunning) {
+                                        return@launch
+                                    }
+                                }
+                                is Resource.Error -> {
                                     _uiState.update {
                                         it.copy(
-                                                isQueueRunning = false,
                                                 userMessage =
-                                                        "Transfer stopped or failed for ${item.displayName}"
+                                                        "Error sending ${item.displayName}: ${res.message}",
+                                                isQueueRunning = false
                                         )
                                     }
                                     return@launch
                                 }
-
-                                removeFileFromQueue(item)
-                                // If stopped or cancelled, exit loop
-                                if (!_uiState.value.isQueueRunning) {
-                                    return@launch
-                                }
+                                is Resource.Loading -> {}
                             }
-                            is Resource.Error -> {
-                                _uiState.update {
-                                    it.copy(
-                                            userMessage =
-                                                    "Error sending ${item.displayName}: ${res.message}",
-                                            isQueueRunning = false
-                                    )
-                                }
-                                return@launch
-                            }
-                            is Resource.Loading -> {}
                         }
+                    } finally {
+                        _uiState.update { it.copy(isQueueRunning = false, currentQueueIndex = 0) }
+                        transferRepository.resumeArmedReceiveIfNeeded(
+                                transferRepository.receiveDestDirFlow.value
+                        )
                     }
-
-                    _uiState.update { it.copy(isQueueRunning = false, currentQueueIndex = 0) }
                 }
     }
 

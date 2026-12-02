@@ -389,14 +389,14 @@ fun AdvancedOptionsBottomSheet(
     }
 }
 
-private fun copyLogsToClipboard(context: Context, text: String) {
+internal fun copyLogsToClipboard(context: Context, text: String) {
     val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
     val clip = ClipData.newPlainText("TurboTransfer Engine Logs", text)
     clipboard?.setPrimaryClip(clip)
     Toast.makeText(context, "Logs copied to clipboard", Toast.LENGTH_SHORT).show()
 }
 
-private fun loadTransferLogs(context: Context, transferId: String, item: HistoryItem): String {
+internal fun loadTransferLogs(context: Context, transferId: String, item: HistoryItem): String {
     // 1. Try reading raw .log file from disk
     val logFile = File(context.filesDir, "logs/$transferId.log")
     if (logFile.exists() && logFile.length() > 0) {

@@ -3,9 +3,11 @@ package com.turbotransfer.presentation.main
 import android.util.Log
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import com.turbotransfer.core.common.Resource
 import com.turbotransfer.data.repository.HotspotRepositoryImpl
 import com.turbotransfer.data.repository.SettingsRepositoryImpl
 import com.turbotransfer.data.repository.TransferRepositoryImpl
+import com.turbotransfer.domain.model.HotspotStateInfo
 import com.turbotransfer.domain.model.TransferProgressInfo
 import com.turbotransfer.domain.model.TransferSession
 import com.turbotransfer.domain.model.TransferStatus
@@ -30,7 +32,13 @@ constructor(
     private val _selectedTab = MutableStateFlow(0)
     val selectedTab: StateFlow<Int> = _selectedTab.asStateFlow()
 
+    val themeMode: StateFlow<String> = settingsRepository.themeModeFlow
     val activeSession: StateFlow<TransferSession?> = transferRepository.activeSessionFlow
+    val isListening: StateFlow<Boolean> = transferRepository.isListeningFlow
+    val isReceiveArmed: StateFlow<Boolean> = transferRepository.isReceiveArmedFlow
+    val isReceiveYieldedForTx: StateFlow<Boolean> = transferRepository.isReceiveYieldedForTxFlow
+    val activePeerName: StateFlow<String> = transferRepository.activePeerNameFlow
+    val hotspotState: StateFlow<HotspotStateInfo> = hotspotRepository.hotspotStateFlow
 
     private val _currentProgress = MutableStateFlow<TransferProgressInfo?>(null)
     val currentProgress: StateFlow<TransferProgressInfo?> = _currentProgress.asStateFlow()
@@ -38,14 +46,30 @@ constructor(
     private val _showStoragePermissionDialog = MutableStateFlow(false)
     val showStoragePermissionDialog: StateFlow<Boolean> = _showStoragePermissionDialog.asStateFlow()
 
+    private var armedSinceMs = 0L
+    private var lastActivityMs = System.currentTimeMillis()
+
     init {
         // Observe progress of active transfer
         viewModelScope.launch {
             activeSession.collectLatest { session ->
                 if (session != null) {
+                    lastActivityMs = System.currentTimeMillis()
                     transferRepository.observeTransferProgress(session.transferId).collect {
                             progress ->
                         _currentProgress.value = progress
+                        lastActivityMs = System.currentTimeMillis()
+                        if (progress != null &&
+                                (progress.status == TransferStatus.COMPLETED ||
+                                        progress.status == TransferStatus.FAILED ||
+                                        progress.status == TransferStatus.CANCELLED) &&
+                                transferRepository.isReceiveArmedFlow.value &&
+                                transferRepository.batchQueueFlow.value.isEmpty()
+                        ) {
+                            transferRepository.resumeArmedReceiveIfNeeded(
+                                    settingsRepository.getReceiveDestDir()
+                            )
+                        }
                     }
                 } else {
                     _currentProgress.value = null
@@ -68,18 +92,46 @@ constructor(
                     val saveDir = settingsRepository.getReceiveDestDir()
                     val incoming = transferRepository.pollPendingIncomingTransfer(saveDir)
                     if (incoming != null && incoming.transferId != prevSessionId) {
-                        _selectedTab.value = 2 // Auto-switch to transfer dashboard
+                        lastActivityMs = System.currentTimeMillis()
+                        _selectedTab.value = 0 // Auto-switch to unified Hub
                     }
                 }
-                delay(250)
+                val pollIntervalMs =
+                        if (isListening.value || isReceiveArmed.value) 400L else 1500L
+                delay(pollIntervalMs)
+            }
+        }
+
+        // Track idle timer for Auto-stop receive (Off | 15m | 30m)
+        viewModelScope.launch {
+            isReceiveArmed.collect { armed ->
+                if (armed) {
+                    armedSinceMs = System.currentTimeMillis()
+                    lastActivityMs = armedSinceMs
+                }
+            }
+        }
+
+        viewModelScope.launch {
+            while (true) {
+                delay(5000)
+                val timeoutMin = settingsRepository.autoStopReceiveMinutesFlow.value
+                val armed = isReceiveArmed.value
+                val status = _currentProgress.value?.status
+                val busy = status == TransferStatus.IN_PROGRESS || status == TransferStatus.PAUSED
+                if (timeoutMin > 0 && armed && !busy) {
+                    val idleMs = System.currentTimeMillis() - maxOf(armedSinceMs, lastActivityMs)
+                    if (idleMs >= timeoutMin * 60_000L) {
+                        transferRepository.disarmReceiveMode()
+                        hotspotRepository.stopHotspot()
+                    }
+                }
             }
         }
     }
 
     fun selectTab(index: Int) {
-        if (_selectedTab.value == 1 && index != 1) {
-            viewModelScope.launch { transferRepository.stopReceiveMode() }
-        }
+        // Leaving Hub intentionally keeps Receive & 5 GHz SoftAP armed across all tabs.
         _selectedTab.value = index
     }
 
@@ -107,13 +159,13 @@ constructor(
     fun handleStartTransferBroadcast(filePath: String, address: String) {
         viewModelScope.launch {
             transferRepository.startTransfer(filePath, address, null)
-            _selectedTab.value = 2
+            _selectedTab.value = 0
         }
     }
 
     fun handleStartHotspotBroadcast() {
         viewModelScope.launch {
-            transferRepository.stopReceiveMode()
+            transferRepository.disarmReceiveMode()
             hotspotRepository.startHotspot(9876) {}
             _selectedTab.value = 0
         }
@@ -126,14 +178,19 @@ constructor(
     fun handleEnterReceiveBroadcast(destDir: String?) {
         viewModelScope.launch {
             val dir = destDir ?: settingsRepository.getReceiveDestDir()
-            transferRepository.enterReceiveMode(dir, null)
-            hotspotRepository.startHotspot(9876) {}
-            _selectedTab.value = 1
+            val res = transferRepository.enterReceiveMode(dir, null)
+            if (res is Resource.Success) {
+                hotspotRepository.startHotspot(9876) {}
+            }
+            _selectedTab.value = 0
         }
     }
 
     fun handleStopReceiveBroadcast() {
-        viewModelScope.launch { transferRepository.stopReceiveMode() }
+        viewModelScope.launch {
+            transferRepository.disarmReceiveMode()
+            hotspotRepository.stopHotspot()
+        }
     }
 
     fun handleRunBenchmarkBroadcast(address: String, sizeMb: UInt) {

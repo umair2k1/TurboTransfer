@@ -20,6 +20,9 @@ import com.turbotransfer.presentation.theme.TurboTransferTheme
 import dagger.hilt.android.AndroidEntryPoint
 
 import androidx.activity.enableEdgeToEdge
+import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.runtime.getValue
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 
 @AndroidEntryPoint
 class MainActivity : ComponentActivity() {
@@ -90,7 +93,13 @@ class MainActivity : ComponentActivity() {
         )
 
         setContent {
-            TurboTransferTheme {
+            val themeMode by mainViewModel.themeMode.collectAsStateWithLifecycle()
+            val isDark = when (themeMode) {
+                "dark" -> true
+                "light" -> false
+                else -> isSystemInDarkTheme()
+            }
+            TurboTransferTheme(darkTheme = isDark) {
                 Surface(
                     modifier = Modifier.fillMaxSize(),
                     color = MaterialTheme.colorScheme.background

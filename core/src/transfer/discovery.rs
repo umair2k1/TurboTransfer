@@ -1,8 +1,84 @@
+use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
+use std::sync::LazyLock;
+use tokio::io::AsyncWriteExt;
 use uuid::Uuid;
 
+use crate::protocol::{
+    encode_frame, FrameReader, HelloData, Message, CURRENT_PROTOCOL_VERSION,
+};
 use crate::transport::UsbTransport;
+
+static LOCAL_DEVICE_NAME: LazyLock<Mutex<Option<String>>> = LazyLock::new(|| Mutex::new(None));
+
+/// Sets the human-readable local device name advertised in protocol `Hello` handshakes.
+pub fn set_local_device_name(name: String) {
+    let trimmed = name.trim().to_string();
+    *LOCAL_DEVICE_NAME.lock() = if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed)
+    };
+}
+
+/// Resolves the local device name from overrides or OS hostname fallbacks.
+pub fn get_local_device_name() -> String {
+    if let Some(ref custom) = *LOCAL_DEVICE_NAME.lock() {
+        return custom.clone();
+    }
+    for key in ["COMPUTERNAME", "HOSTNAME", "HOST"] {
+        if let Ok(val) = std::env::var(key) {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                return trimmed.to_string();
+            }
+        }
+    }
+    if let Ok(hostname) = std::fs::read_to_string("/etc/hostname") {
+        let trimmed = hostname.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_string();
+        }
+    }
+    "TurboTransfer".to_string()
+}
+
+/// Performs a lightweight `Hello` handshake against a peer endpoint to retrieve its advertised name.
+pub async fn probe_peer_hello(address: &str, timeout_ms: u64) -> Option<String> {
+    let clean_addr = address.split('#').next().unwrap_or(address).trim();
+    if clean_addr.is_empty() {
+        return None;
+    }
+    let duration = std::time::Duration::from_millis(timeout_ms.max(80));
+    tokio::time::timeout(duration, async move {
+        let mut stream = tokio::net::TcpStream::connect(clean_addr).await.ok()?;
+        let _ = stream.set_nodelay(true);
+        let hello = Message::Hello(HelloData {
+            device_id: Uuid::new_v4(),
+            device_name: get_local_device_name(),
+            protocol_version: CURRENT_PROTOCOL_VERSION,
+        });
+        let frame = encode_frame(&hello).ok()?;
+        stream.write_all(&frame).await.ok()?;
+        let _ = stream.flush().await;
+        let mut reader = FrameReader::new(stream);
+        match reader.read_frame().await {
+            Ok(Some(Message::Hello(peer))) => {
+                let name = peer.device_name.trim().to_string();
+                if name.is_empty() || name == "TurboReceiver" || name == "TurboSender" {
+                    None
+                } else {
+                    Some(name)
+                }
+            }
+            _ => None,
+        }
+    })
+    .await
+    .ok()
+    .flatten()
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TransportPreference {

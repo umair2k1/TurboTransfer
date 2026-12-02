@@ -1,93 +1,117 @@
-use ratatui::layout::{Constraint, Direction, Layout, Rect};
+use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, BorderType, Borders, Paragraph, Tabs};
+use ratatui::widgets::Paragraph;
 use ratatui::Frame;
 
-use crate::app::{AppState, SettingsTab};
+use crate::app::{AppState, InputTarget, SettingsField};
+use crate::ui::hairline;
 
 pub fn render_settings(f: &mut Frame, app: &AppState, area: Rect) {
-    let chunks = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Length(3), // Tab Bar
-            Constraint::Min(10),   // Active Tab Body
-        ])
-        .split(area);
+    let mut lines = vec![
+        Line::from(""),
+        Line::from(Span::styled(
+            "  Device, Storage & Link Defaults",
+            Style::default()
+                .fg(Color::White)
+                .add_modifier(Modifier::BOLD),
+        )),
+        Line::from(Span::styled(
+            format!("  {}", hairline(area.width.saturating_sub(4) as usize)),
+            Style::default().fg(Color::DarkGray),
+        )),
+        Line::from(""),
+    ];
 
-    // Render Sub-Tabs
-    let titles: Vec<Line> = SettingsTab::ALL
-        .iter()
-        .map(|t| {
-            let style = if *t == app.settings_tab {
-                Style::default().fg(Color::White).add_modifier(Modifier::BOLD)
+    for (idx, &field) in SettingsField::ALL.iter().enumerate() {
+        let is_selected = idx == app.settings_index;
+        let (label, value, hint, is_editing_this) = match field {
+            SettingsField::DeviceName => {
+                let editing = app.input_target == InputTarget::SettingsDeviceName;
+                (
+                    "Device Name",
+                    if editing {
+                        format!("{}_", app.edit_buffer)
+                    } else {
+                        app.settings.device_name.clone()
+                    },
+                    "Broadcast in peer discovery handshakes",
+                    editing,
+                )
+            }
+            SettingsField::DownloadDir => {
+                let editing = app.input_target == InputTarget::SettingsDownloadDir;
+                (
+                    "Download Folder",
+                    if editing {
+                        format!("{}_", app.edit_buffer)
+                    } else {
+                        app.settings.download_dir.clone()
+                    },
+                    "Target directory for received files (~ supported)",
+                    editing,
+                )
+            }
+            SettingsField::TransportPref => (
+                "Default Transport",
+                app.settings.transport_pref.clone(),
+                "Automatic · Combined · USB only · Wi-Fi Direct only",
+                false,
+            ),
+            SettingsField::P2pBand => (
+                "Wi-Fi Direct Band",
+                app.settings.p2p_band.clone(),
+                "5 GHz (Primary) · 2.4 GHz (Fallback)",
+                false,
+            ),
+            SettingsField::PollInterval => (
+                "Progress Poll Interval",
+                format!("{} ms", app.settings.poll_interval_ms),
+                "150 ms · 250 ms · 500 ms",
+                false,
+            ),
+        };
+
+        let cursor = if is_selected { "  ❯ " } else { "    " };
+        let label_style = Style::default()
+            .fg(if is_selected { Color::White } else { Color::Gray })
+            .add_modifier(if is_selected {
+                Modifier::BOLD
             } else {
-                Style::default().fg(Color::DarkGray)
-            };
-            Line::from(vec![Span::styled(format!("  {}  ", t.title()), style)])
-        })
-        .collect();
+                Modifier::empty()
+            });
+        let value_style = if is_editing_this {
+            Style::default()
+                .fg(Color::Yellow)
+                .add_modifier(Modifier::BOLD)
+        } else if is_selected {
+            Style::default()
+                .fg(Color::White)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(Color::Gray)
+        };
 
-    let tabs = Tabs::new(titles)
-        .block(
-            Block::default()
-                .borders(Borders::ALL)
-                .border_type(BorderType::Rounded)
-                .border_style(Style::default().fg(Color::DarkGray))
-                .title(" Settings Category "),
-        )
-        .select(app.settings_tab as usize);
-    f.render_widget(tabs, chunks[0]);
-
-    // Active Tab Body
-    let body_block = Block::default()
-        .borders(Borders::ALL)
-        .border_type(BorderType::Rounded)
-        .border_style(Style::default().fg(Color::DarkGray))
-        .title(format!(" {} Configuration ", app.settings_tab.title()));
-
-    let mut lines = Vec::new();
-    lines.push(Line::from(""));
-
-    match app.settings_tab {
-        SettingsTab::Transport => {
-            lines.push(render_setting_row("Transport Priority", &app.settings.transport_pref, app.settings_item == 0, "Default channel: Automatic (Combined multipath)"));
-            lines.push(render_setting_row("Wi-Fi Direct Band", &app.settings.p2p_band, app.settings_item == 1, "5 GHz primary for wire-speed (~35 MB/s); 2.4 GHz fallback"));
-        }
-        SettingsTab::Storage => {
-            lines.push(render_setting_row("Default Download Directory", &app.settings.download_dir, false, "Target folder where received files are saved"));
-            lines.push(render_setting_row("Progress Polling Interval", &format!("{} ms", app.settings.poll_interval_ms), false, "UI refresh cadence"));
-        }
+        lines.push(Line::from(vec![
+            Span::styled(
+                cursor,
+                Style::default()
+                    .fg(if is_selected {
+                        Color::Yellow
+                    } else {
+                        Color::DarkGray
+                    })
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(format!("{:<24}", label), label_style),
+            Span::styled(format!("{:<30}", value), value_style),
+        ]));
+        lines.push(Line::from(Span::styled(
+            format!("      {}", hint),
+            Style::default().fg(Color::DarkGray),
+        )));
+        lines.push(Line::from(""));
     }
 
-    let para = Paragraph::new(lines).block(body_block);
-    f.render_widget(para, chunks[1]);
-}
-
-fn render_setting_row(label: &str, value: &str, is_active: bool, hint: &str) -> Line<'static> {
-    let prefix = if is_active { " ► " } else { "   " };
-    let prefix_style = if is_active {
-        Style::default().fg(Color::White).add_modifier(Modifier::BOLD)
-    } else {
-        Style::default().fg(Color::DarkGray)
-    };
-
-    let label_style = if is_active {
-        Style::default().fg(Color::White).add_modifier(Modifier::BOLD)
-    } else {
-        Style::default().fg(Color::Gray)
-    };
-
-    let value_style = if is_active {
-        Style::default().fg(Color::Green).add_modifier(Modifier::BOLD)
-    } else {
-        Style::default().fg(Color::White)
-    };
-
-    Line::from(vec![
-        Span::styled(prefix.to_string(), prefix_style),
-        Span::styled(format!("{:<30}", label), label_style),
-        Span::styled(format!(": {:<25}", value), value_style),
-        Span::styled(format!("  ({})", hint), Style::default().fg(Color::DarkGray)),
-    ])
+    f.render_widget(Paragraph::new(lines), area);
 }

@@ -92,6 +92,11 @@ class RustCoreDataSource @Inject constructor(
                 durationSeconds = ffiProgress.durationSeconds,
                 usbBytesTransferred = ffiProgress.usbBytesTransferred.toLong(),
                 wifiBytesTransferred = ffiProgress.wifiBytesTransferred.toLong(),
+                totalChunks = ffiProgress.totalChunks.toInt(),
+                completedChunks = ffiProgress.completedChunks.toInt(),
+                retryCount = ffiProgress.retryCount.toLong(),
+                usbErrors = ffiProgress.usbErrors.toLong(),
+                wifiErrors = ffiProgress.wifiErrors.toLong(),
                 status = status
             )
         } catch (e: Exception) {
@@ -102,6 +107,14 @@ class RustCoreDataSource @Inject constructor(
     suspend fun getTransfers(): List<FfiTransferSummary> = withContext(dispatcherProvider.io) {
         try {
             uniffi.turbotransfer_core.getTransfers()
+        } catch (e: Exception) {
+            emptyList()
+        }
+    }
+
+    suspend fun getActiveTransfers(): List<FfiTransferSummary> = withContext(dispatcherProvider.io) {
+        try {
+            uniffi.turbotransfer_core.getActiveTransfers()
         } catch (e: Exception) {
             emptyList()
         }

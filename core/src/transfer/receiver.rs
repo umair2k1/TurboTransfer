@@ -73,6 +73,10 @@ static ACTIVE_RECEIVE_SESSIONS: std::sync::LazyLock<
     Mutex<HashMap<Uuid, Arc<ActiveReceiveSession>>>,
 > = std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
 
+static RECEIVE_INIT_LOCKS: std::sync::LazyLock<
+    Mutex<HashMap<Uuid, Arc<tokio::sync::Mutex<()>>>>,
+> = std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
+
 pub(crate) fn get_active_receive_sessions(
 ) -> &'static Mutex<HashMap<Uuid, Arc<ActiveReceiveSession>>> {
     &ACTIVE_RECEIVE_SESSIONS
@@ -82,6 +86,338 @@ pub(crate) fn cancel_receive_session(transfer_id: Uuid) {
     if let Some(s) = get_active_receive_sessions().lock().remove(&transfer_id) {
         s.disk_tx.close();
     }
+}
+
+/// Returns the shared `ActiveReceiveSession` for `offer.transfer_id`, initializing
+/// the backing `.part` file on a blocking worker without holding the global session map lock.
+async fn get_or_init_receive_session(
+    offer: &crate::protocol::TransferOfferData,
+    dest_dir: &PathBuf,
+    telemetry: &Arc<TransferTelemetry>,
+) -> Result<Arc<ActiveReceiveSession>, TransferSessionError> {
+    if let Some(existing) = get_active_receive_sessions()
+        .lock()
+        .get(&offer.transfer_id)
+        .cloned()
+    {
+        return Ok(existing);
+    }
+
+    let init_lock = {
+        let mut locks = RECEIVE_INIT_LOCKS.lock();
+        locks
+            .entry(offer.transfer_id)
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+            .clone()
+    };
+    let guard = init_lock.lock().await;
+
+    let existing = get_active_receive_sessions()
+        .lock()
+        .get(&offer.transfer_id)
+        .cloned();
+    let res = if let Some(session) = existing {
+        Ok(session)
+    } else {
+        init_receive_session_inner(offer, dest_dir, telemetry).await
+    };
+
+    drop(guard);
+    let mut locks = RECEIVE_INIT_LOCKS.lock();
+    if let Some(cur) = locks.get(&offer.transfer_id) {
+        if Arc::ptr_eq(cur, &init_lock) && Arc::strong_count(cur) <= 2 {
+            locks.remove(&offer.transfer_id);
+        }
+    }
+    res
+}
+
+async fn init_receive_session_inner(
+    offer: &crate::protocol::TransferOfferData,
+    dest_dir: &PathBuf,
+    telemetry: &Arc<TransferTelemetry>,
+) -> Result<Arc<ActiveReceiveSession>, TransferSessionError> {
+    let is_ephemeral = offer.purpose != crate::benchmark::TransferPurpose::Normal;
+    let effective_dest = if is_ephemeral {
+        default_temp_dir()
+    } else {
+        dest_dir.clone()
+    };
+    let transfer_id = offer.transfer_id;
+    let file_id = offer.file_id;
+    let file_name = offer.file_name.clone();
+    let file_size = offer.file_size;
+
+    let (part_path, final_path, file, pre_us, tracker, completed_set) =
+        tokio::task::spawn_blocking(move || -> Result<_, TransferSessionError> {
+            std::fs::create_dir_all(&effective_dest)?;
+            let (part_path, final_path) =
+                crate::util::storage::resolve_secure_paths(&effective_dest, &file_name)?;
+            let file = crate::util::storage::open_sequential_write(&part_path)?;
+
+            let t_pre = std::time::Instant::now();
+            crate::util::storage::preallocate_file(&file, file_size)?;
+            let pre_us = t_pre.elapsed().as_micros() as u64;
+
+            let (tracker, completed_set) = if !is_ephemeral {
+                if let Some((_, meta)) = find_resumable_transfer(Some(transfer_id)) {
+                    if !meta.completed_ranges.is_empty() {
+                        let mut set = std::collections::HashSet::new();
+                        for &(start, end) in &meta.completed_ranges {
+                            for cid in start..=end {
+                                set.insert(cid);
+                            }
+                        }
+                        (
+                            InMemoryChunkTracker::from_ranges(
+                                transfer_id,
+                                file_id,
+                                &meta.completed_ranges,
+                            ),
+                            set,
+                        )
+                    } else {
+                        (
+                            InMemoryChunkTracker::new(),
+                            std::collections::HashSet::new(),
+                        )
+                    }
+                } else {
+                    (
+                        InMemoryChunkTracker::new(),
+                        std::collections::HashSet::new(),
+                    )
+                }
+            } else {
+                (
+                    InMemoryChunkTracker::new(),
+                    std::collections::HashSet::new(),
+                )
+            };
+
+            Ok((part_path, final_path, file, pre_us, tracker, completed_set))
+        })
+        .await
+        .map_err(|e| {
+            TransferSessionError::Io(std::io::Error::new(
+                std::io::ErrorKind::Other,
+                format!("Receive file preparation task failed: {}", e),
+            ))
+        })??;
+
+    telemetry.record_event(
+        TransferStage::DiskWrite,
+        EventLevel::Debug,
+        "ReceiverDisk",
+        None,
+        Some(pre_us),
+        Some(offer.file_size),
+        format!("Preallocated {} bytes in {} us", offer.file_size, pre_us),
+        None,
+    );
+
+    let transport_label = match offer.purpose {
+        crate::benchmark::TransferPurpose::Benchmark => "Benchmark (Receiving)".to_string(),
+        crate::benchmark::TransferPurpose::Calibration => {
+            "Calibration (Receiving)".to_string()
+        }
+        crate::benchmark::TransferPurpose::Normal => "Multi-Channel Ingestion".to_string(),
+    };
+    register_active_transfer(
+        offer.transfer_id,
+        offer.file_name.clone(),
+        offer.file_size,
+        TransferRole::Receiver,
+        offer.total_chunks,
+        transport_label,
+    );
+
+    let is_sender_in_same_process = {
+        let reg = get_registry();
+        let reg_map = reg.transfers.lock();
+        reg_map
+            .get(&offer.transfer_id)
+            .map_or(false, |r| r.role == TransferRole::Sender)
+    };
+
+    if !is_sender_in_same_process && !is_ephemeral {
+        let meta_path = default_data_dir().join(format!("{}.meta.json", offer.transfer_id));
+        let initial_meta = TransferMeta::new(
+            offer.transfer_id,
+            offer.file_id,
+            offer.file_name.clone(),
+            offer.file_size,
+            offer.chunk_size,
+            offer.total_chunks,
+            TransferRole::Receiver,
+            Uuid::nil(),
+        );
+        let (actor_handle, _actor_join) = MetaActor::spawn(meta_path, initial_meta, 100);
+        set_transfer_actor_handle(offer.transfer_id, actor_handle);
+    }
+
+    let disk_error = Arc::new(Mutex::new(None));
+    let disk_error_clone = disk_error.clone();
+
+    // Bounded disk queue (128 chunks = 256 MiB RAM bound)
+    let (disk_tx, disk_rx) = async_channel::bounded::<DiskWriteCmd>(128);
+    let writer_file = Arc::new(file);
+    let tel_for_disk = telemetry.clone();
+    let total_chunks = offer.total_chunks;
+
+    let rx = disk_rx.clone();
+    let file_ref = writer_file.clone();
+    let tel = tel_for_disk.clone();
+    let err_slot = disk_error_clone.clone();
+
+    // Single dedicated sequential reordering writer thread:
+    // Eliminates Windows NTFS Valid Data Length (VDL) cluster zero-fill locks and random write thrashing
+    let handle = tokio::task::spawn_blocking(move || {
+        let mut next_expected_chunk = 0u32;
+        while next_expected_chunk < total_chunks && completed_set.contains(&next_expected_chunk) {
+            next_expected_chunk += 1;
+        }
+
+        let mut pending_chunks: std::collections::BTreeMap<u32, (u64, Vec<u8>)> =
+            std::collections::BTreeMap::new();
+        const MAX_PENDING_CHUNKS: usize = 128;
+
+        while let Ok(cmd) = rx.recv_blocking() {
+            match cmd {
+                DiskWriteCmd::Write {
+                    chunk_id,
+                    file_offset,
+                    payload,
+                    queue_depth,
+                } => {
+                    if chunk_id > next_expected_chunk {
+                        pending_chunks.insert(chunk_id, (file_offset, payload));
+                        // Safety overflow fallback: if reorder buffer exceeds bound (e.g. stalled stream),
+                        // force write the lowest buffered chunk to prevent memory exhaustion and unblock.
+                        if pending_chunks.len() >= MAX_PENDING_CHUNKS {
+                            if let Some((lowest_id, (offset, p))) = pending_chunks.pop_first() {
+                                log::warn!(
+                                    "Sequential reorder buffer reached limit ({} chunks), writing lowest chunk #{} (offset {})",
+                                    pending_chunks.len() + 1,
+                                    lowest_id,
+                                    offset
+                                );
+                                let t_w0 = std::time::Instant::now();
+                                let len = p.len() as u64;
+                                if let Err(e) =
+                                    crate::util::storage::write_at_offset(&file_ref, offset, &p)
+                                {
+                                    log::error!("Disk write error: {}", e);
+                                    *err_slot.lock() = Some(e.to_string());
+                                    break;
+                                }
+                                let write_us = t_w0.elapsed().as_micros() as u64;
+                                tel.record_disk_write(lowest_id, len, write_us, queue_depth);
+                                next_expected_chunk = lowest_id + 1;
+                                while next_expected_chunk < total_chunks
+                                    && completed_set.contains(&next_expected_chunk)
+                                {
+                                    next_expected_chunk += 1;
+                                }
+                            }
+                        }
+                        continue;
+                    }
+
+                    if chunk_id < next_expected_chunk {
+                        // Duplicate / already written
+                        continue;
+                    }
+
+                    // chunk_id == next_expected_chunk
+                    let t_w0 = std::time::Instant::now();
+                    let len = payload.len() as u64;
+                    if let Err(e) =
+                        crate::util::storage::write_at_offset(&file_ref, file_offset, &payload)
+                    {
+                        log::error!("Sequential disk write error: {}", e);
+                        *err_slot.lock() = Some(e.to_string());
+                        break;
+                    }
+                    let write_us = t_w0.elapsed().as_micros() as u64;
+                    tel.record_disk_write(chunk_id, len, write_us, queue_depth);
+                    next_expected_chunk += 1;
+
+                    while next_expected_chunk < total_chunks
+                        && completed_set.contains(&next_expected_chunk)
+                    {
+                        next_expected_chunk += 1;
+                    }
+
+                    // Drain all contiguous pending chunks in ascending order
+                    while let Some((&next_id, _)) =
+                        pending_chunks.range(next_expected_chunk..).next()
+                    {
+                        if next_id == next_expected_chunk {
+                            let (_, (offset, p)) = pending_chunks.remove_entry(&next_id).unwrap();
+                            let t_drain = std::time::Instant::now();
+                            let p_len = p.len() as u64;
+                            if let Err(e) =
+                                crate::util::storage::write_at_offset(&file_ref, offset, &p)
+                            {
+                                log::error!(
+                                    "Sequential disk write error on buffered chunk: {}",
+                                    e
+                                );
+                                *err_slot.lock() = Some(e.to_string());
+                                break;
+                            }
+                            let drain_us = t_drain.elapsed().as_micros() as u64;
+                            tel.record_disk_write(next_id, p_len, drain_us, rx.len() as u32);
+                            next_expected_chunk += 1;
+
+                            while next_expected_chunk < total_chunks
+                                && completed_set.contains(&next_expected_chunk)
+                            {
+                                next_expected_chunk += 1;
+                            }
+                        } else {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        // Flush any remaining buffered chunks upon channel close
+        while let Some((cid, (offset, p))) = pending_chunks.pop_first() {
+            let t_drain = std::time::Instant::now();
+            let p_len = p.len() as u64;
+            if let Err(e) = crate::util::storage::write_at_offset(&file_ref, offset, &p) {
+                log::error!("Flush disk write error on chunk {}: {}", cid, e);
+                *err_slot.lock() = Some(e.to_string());
+                break;
+            }
+            let drain_us = t_drain.elapsed().as_micros() as u64;
+            tel.record_disk_write(cid, p_len, drain_us, 0);
+        }
+    });
+    let worker_handles = vec![handle];
+    let new_session = Arc::new(ActiveReceiveSession {
+        file_path: final_path,
+        part_path,
+        disk_tx,
+        disk_error,
+        tracker: Arc::new(Mutex::new(tracker)),
+        chunk_crcs: Arc::new(Mutex::new(HashMap::new())),
+        total_chunks: offer.total_chunks,
+        bytes_recv_total: Arc::new(AtomicU64::new(0)),
+        completed_chunks_count: Arc::new(AtomicU32::new(0)),
+        is_completed: Arc::new(AtomicBool::new(false)),
+        is_sender_in_same_process,
+        is_ephemeral,
+        telemetry: telemetry.clone(),
+        worker_handles: Arc::new(Mutex::new(worker_handles)),
+    });
+    get_active_receive_sessions()
+        .lock()
+        .insert(offer.transfer_id, new_session.clone());
+    Ok(new_session)
 }
 
 /// Enters receive mode, listening on a real network interface (e.g. `0.0.0.0:9876`) or loopback via `TcpListenerTransport`.
@@ -108,7 +444,22 @@ pub async fn enter_receive_mode(
         }
     }
 
-    // 2. Bind TCP listener with graceful AddrInUse fallback
+    // 2. Release any stale host ADB forward on 9876 before binding the local listener
+    #[cfg(not(target_os = "android"))]
+    if addr == DEFAULT_LISTEN_ADDR || addr.ends_with(":9876") {
+        let _ = tokio::task::spawn_blocking(|| {
+            if let Ok(devices) = UsbTransport::list_adb_devices() {
+                for dev in devices {
+                    if dev.state == "device" {
+                        let _ = UsbTransport::remove_adb_forward(&dev.serial, 9876);
+                    }
+                }
+            }
+        })
+        .await;
+    }
+
+    // 3. Bind TCP listener with graceful AddrInUse fallback
     let listener = match TcpListenerTransport::bind(addr).await {
         Ok(l) => l,
         Err(crate::transport::TransportError::Io(ref e))
@@ -139,17 +490,39 @@ pub async fn enter_receive_mode(
         if address.is_none() || address.as_deref() == Some(DEFAULT_LISTEN_ADDR) {
             crate::util::runtime::spawn_task(async {
                 log::info!("[ReceiveMode] Starting auto hotspot trigger and discovery...");
-                let mut target_serial = None;
-                if let Ok(devices) = UsbTransport::list_adb_devices() {
-                    for dev in devices {
-                        if dev.state == "device" {
-                            let _ = UsbTransport::setup_default_adb_tunnels(&dev.serial);
-                            let _ = UsbTransport::trigger_android_hotspot(&dev.serial);
-                            target_serial = Some(dev.serial);
-                            break;
+                let target_serial = tokio::task::spawn_blocking(|| {
+                    let mut chosen = None;
+                    if let Ok(devices) = UsbTransport::list_adb_devices() {
+                        for dev in devices {
+                            if dev.state == "device" {
+                                // Disarms Android receive without tearing down an active hotspot
+                                let _ = UsbTransport::trigger_android_hotspot(&dev.serial);
+                                let _ = UsbTransport::remove_adb_forward(&dev.serial, 9876);
+                                let _ = UsbTransport::setup_adb_forward(&dev.serial, 9875, 9875);
+                                std::thread::sleep(std::time::Duration::from_millis(200));
+                                let _ = UsbTransport::setup_adb_reverse(&dev.serial, 9876, 9876);
+                                if let Ok(rev_out) =
+                                    UsbTransport::run_adb_cmd(&["-s", &dev.serial, "reverse", "--list"])
+                                {
+                                    if !String::from_utf8_lossy(&rev_out.stdout).contains("tcp:9876") {
+                                        std::thread::sleep(std::time::Duration::from_millis(350));
+                                        let _ = UsbTransport::setup_adb_reverse(
+                                            &dev.serial,
+                                            9876,
+                                            9876,
+                                        );
+                                    }
+                                }
+                                chosen = Some(dev.serial);
+                                break;
+                            }
                         }
                     }
-                }
+                    chosen
+                })
+                .await
+                .ok()
+                .flatten();
 
                 log::info!(
                     "[ReceiveMode] Polling hotspot with target_serial={:?}...",
@@ -255,7 +628,7 @@ pub(crate) async fn handle_incoming_receive_transport(
     // Reply Hello
     let receiver_hello = Message::Hello(HelloData {
         device_id: Uuid::new_v4(),
-        device_name: "TurboReceiver".to_string(),
+        device_name: crate::transfer::discovery::get_local_device_name(),
         protocol_version: CURRENT_PROTOCOL_VERSION,
     });
     transport.send_frame(&receiver_hello).await?;
@@ -294,292 +667,7 @@ pub(crate) async fn handle_incoming_receive_transport(
     );
 
     // 3. Get or create ActiveReceiveSession
-    let session = {
-        let mut map = get_active_receive_sessions().lock();
-        if let Some(existing) = map.get(&offer.transfer_id) {
-            existing.clone()
-        } else {
-            let is_ephemeral = offer.purpose != crate::benchmark::TransferPurpose::Normal;
-            let effective_dest = if is_ephemeral {
-                default_temp_dir()
-            } else {
-                dest_dir.clone()
-            };
-            std::fs::create_dir_all(&effective_dest)?;
-            let (part_path, final_path) =
-                crate::util::storage::resolve_secure_paths(&effective_dest, &offer.file_name)?;
-            let file = crate::util::storage::open_sequential_write(&part_path)?;
-
-            let t_pre = std::time::Instant::now();
-            crate::util::storage::preallocate_file(&file, offer.file_size)?;
-            let pre_us = t_pre.elapsed().as_micros() as u64;
-
-            telemetry.record_event(
-                TransferStage::DiskWrite,
-                EventLevel::Debug,
-                "ReceiverDisk",
-                None,
-                Some(pre_us),
-                Some(offer.file_size),
-                format!("Preallocated {} bytes in {} us", offer.file_size, pre_us),
-                None,
-            );
-
-            let transport_label = match offer.purpose {
-                crate::benchmark::TransferPurpose::Benchmark => "Benchmark (Receiving)".to_string(),
-                crate::benchmark::TransferPurpose::Calibration => {
-                    "Calibration (Receiving)".to_string()
-                }
-                crate::benchmark::TransferPurpose::Normal => "Multi-Channel Ingestion".to_string(),
-            };
-            register_active_transfer(
-                offer.transfer_id,
-                offer.file_name.clone(),
-                offer.file_size,
-                TransferRole::Receiver,
-                offer.total_chunks,
-                transport_label,
-            );
-
-            let is_sender_in_same_process = {
-                let reg = get_registry();
-                let reg_map = reg.transfers.lock();
-                reg_map
-                    .get(&offer.transfer_id)
-                    .map_or(false, |r| r.role == TransferRole::Sender)
-            };
-
-            if !is_sender_in_same_process && !is_ephemeral {
-                let meta_path = default_data_dir().join(format!("{}.meta.json", offer.transfer_id));
-                let initial_meta = TransferMeta::new(
-                    offer.transfer_id,
-                    offer.file_id,
-                    offer.file_name.clone(),
-                    offer.file_size,
-                    offer.chunk_size,
-                    offer.total_chunks,
-                    TransferRole::Receiver,
-                    Uuid::nil(),
-                );
-                let (actor_handle, _actor_join) = MetaActor::spawn(meta_path, initial_meta, 100);
-                set_transfer_actor_handle(offer.transfer_id, actor_handle);
-            }
-
-            let (tracker, completed_set) = if !is_ephemeral {
-                if let Some((_, meta)) = find_resumable_transfer(Some(offer.transfer_id)) {
-                    if !meta.completed_ranges.is_empty() {
-                        let mut set = std::collections::HashSet::new();
-                        for &(start, end) in &meta.completed_ranges {
-                            for cid in start..=end {
-                                set.insert(cid);
-                            }
-                        }
-                        (
-                            InMemoryChunkTracker::from_ranges(
-                                offer.transfer_id,
-                                offer.file_id,
-                                &meta.completed_ranges,
-                            ),
-                            set,
-                        )
-                    } else {
-                        (
-                            InMemoryChunkTracker::new(),
-                            std::collections::HashSet::new(),
-                        )
-                    }
-                } else {
-                    (
-                        InMemoryChunkTracker::new(),
-                        std::collections::HashSet::new(),
-                    )
-                }
-            } else {
-                (
-                    InMemoryChunkTracker::new(),
-                    std::collections::HashSet::new(),
-                )
-            };
-
-            let disk_error = Arc::new(Mutex::new(None));
-            let disk_error_clone = disk_error.clone();
-
-            // Bounded disk queue (128 chunks = 256 MiB RAM bound)
-            let (disk_tx, disk_rx) = async_channel::bounded::<DiskWriteCmd>(128);
-            let writer_file = Arc::new(file);
-            let tel_for_disk = telemetry.clone();
-            let total_chunks = offer.total_chunks;
-
-            let rx = disk_rx.clone();
-            let file_ref = writer_file.clone();
-            let tel = tel_for_disk.clone();
-            let err_slot = disk_error_clone.clone();
-
-            // Single dedicated sequential reordering writer thread:
-            // Eliminates Windows NTFS Valid Data Length (VDL) cluster zero-fill locks and random write thrashing
-            let handle = tokio::task::spawn_blocking(move || {
-                let mut next_expected_chunk = 0u32;
-                while next_expected_chunk < total_chunks
-                    && completed_set.contains(&next_expected_chunk)
-                {
-                    next_expected_chunk += 1;
-                }
-
-                let mut pending_chunks: std::collections::BTreeMap<u32, (u64, Vec<u8>)> =
-                    std::collections::BTreeMap::new();
-                const MAX_PENDING_CHUNKS: usize = 128;
-
-                while let Ok(cmd) = rx.recv_blocking() {
-                    match cmd {
-                        DiskWriteCmd::Write {
-                            chunk_id,
-                            file_offset,
-                            payload,
-                            queue_depth,
-                        } => {
-                            if chunk_id > next_expected_chunk {
-                                pending_chunks.insert(chunk_id, (file_offset, payload));
-                                // Safety overflow fallback: if reorder buffer exceeds bound (e.g. stalled stream),
-                                // force write the lowest buffered chunk to prevent memory exhaustion and unblock.
-                                if pending_chunks.len() >= MAX_PENDING_CHUNKS {
-                                    if let Some((lowest_id, (offset, p))) =
-                                        pending_chunks.pop_first()
-                                    {
-                                        log::warn!(
-                                            "Sequential reorder buffer reached limit ({} chunks), writing lowest chunk #{} (offset {})",
-                                            pending_chunks.len() + 1,
-                                            lowest_id,
-                                            offset
-                                        );
-                                        let t_w0 = std::time::Instant::now();
-                                        let len = p.len() as u64;
-                                        if let Err(e) = crate::util::storage::write_at_offset(
-                                            &file_ref, offset, &p,
-                                        ) {
-                                            log::error!("Disk write error: {}", e);
-                                            *err_slot.lock() = Some(e.to_string());
-                                            break;
-                                        }
-                                        let write_us = t_w0.elapsed().as_micros() as u64;
-                                        tel.record_disk_write(
-                                            lowest_id,
-                                            len,
-                                            write_us,
-                                            queue_depth,
-                                        );
-                                        next_expected_chunk = lowest_id + 1;
-                                        while next_expected_chunk < total_chunks
-                                            && completed_set.contains(&next_expected_chunk)
-                                        {
-                                            next_expected_chunk += 1;
-                                        }
-                                    }
-                                }
-                                continue;
-                            }
-
-                            if chunk_id < next_expected_chunk {
-                                // Duplicate / already written
-                                continue;
-                            }
-
-                            // chunk_id == next_expected_chunk
-                            let t_w0 = std::time::Instant::now();
-                            let len = payload.len() as u64;
-                            if let Err(e) = crate::util::storage::write_at_offset(
-                                &file_ref,
-                                file_offset,
-                                &payload,
-                            ) {
-                                log::error!("Sequential disk write error: {}", e);
-                                *err_slot.lock() = Some(e.to_string());
-                                break;
-                            }
-                            let write_us = t_w0.elapsed().as_micros() as u64;
-                            tel.record_disk_write(chunk_id, len, write_us, queue_depth);
-                            next_expected_chunk += 1;
-
-                            while next_expected_chunk < total_chunks
-                                && completed_set.contains(&next_expected_chunk)
-                            {
-                                next_expected_chunk += 1;
-                            }
-
-                            // Drain all contiguous pending chunks in ascending order
-                            while let Some((&next_id, _)) =
-                                pending_chunks.range(next_expected_chunk..).next()
-                            {
-                                if next_id == next_expected_chunk {
-                                    let (_, (offset, p)) =
-                                        pending_chunks.remove_entry(&next_id).unwrap();
-                                    let t_drain = std::time::Instant::now();
-                                    let p_len = p.len() as u64;
-                                    if let Err(e) =
-                                        crate::util::storage::write_at_offset(&file_ref, offset, &p)
-                                    {
-                                        log::error!(
-                                            "Sequential disk write error on buffered chunk: {}",
-                                            e
-                                        );
-                                        *err_slot.lock() = Some(e.to_string());
-                                        break;
-                                    }
-                                    let drain_us = t_drain.elapsed().as_micros() as u64;
-                                    tel.record_disk_write(
-                                        next_id,
-                                        p_len,
-                                        drain_us,
-                                        rx.len() as u32,
-                                    );
-                                    next_expected_chunk += 1;
-
-                                    while next_expected_chunk < total_chunks
-                                        && completed_set.contains(&next_expected_chunk)
-                                    {
-                                        next_expected_chunk += 1;
-                                    }
-                                } else {
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                }
-
-                // Flush any remaining buffered chunks upon channel close
-                while let Some((cid, (offset, p))) = pending_chunks.pop_first() {
-                    let t_drain = std::time::Instant::now();
-                    let p_len = p.len() as u64;
-                    if let Err(e) = crate::util::storage::write_at_offset(&file_ref, offset, &p) {
-                        log::error!("Flush disk write error on chunk {}: {}", cid, e);
-                        *err_slot.lock() = Some(e.to_string());
-                        break;
-                    }
-                    let drain_us = t_drain.elapsed().as_micros() as u64;
-                    tel.record_disk_write(cid, p_len, drain_us, 0);
-                }
-            });
-            let worker_handles = vec![handle];
-            let new_session = Arc::new(ActiveReceiveSession {
-                file_path: final_path,
-                part_path,
-                disk_tx,
-                disk_error,
-                tracker: Arc::new(Mutex::new(tracker)),
-                chunk_crcs: Arc::new(Mutex::new(HashMap::new())),
-                total_chunks: offer.total_chunks,
-                bytes_recv_total: Arc::new(AtomicU64::new(0)),
-                completed_chunks_count: Arc::new(AtomicU32::new(0)),
-                is_completed: Arc::new(AtomicBool::new(false)),
-                is_sender_in_same_process,
-                is_ephemeral,
-                telemetry: telemetry.clone(),
-                worker_handles: Arc::new(Mutex::new(worker_handles)),
-            });
-            map.insert(offer.transfer_id, new_session.clone());
-            new_session
-        }
-    };
+    let session = get_or_init_receive_session(&offer, &dest_dir, &telemetry).await?;
     let actor_handle = get_transfer_actor_handle(offer.transfer_id);
 
     // 4. Send TransferAccept
@@ -1027,4 +1115,51 @@ pub fn leave_receive_mode(address: Option<&str>) -> bool {
     }
 
     had_listeners
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::protocol::TransferOfferData;
+
+    #[tokio::test]
+    async fn test_get_or_init_receive_session_dedups_concurrent_channels() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let transfer_id = Uuid::new_v4();
+        let offer = TransferOfferData {
+            transfer_id,
+            file_id: Uuid::new_v4(),
+            file_name: "concurrent_init.bin".to_string(),
+            file_size: 1024 * 1024,
+            chunk_size: 256 * 1024,
+            total_chunks: 4,
+            checksum_algo: "xxhash64".to_string(),
+            purpose: crate::benchmark::TransferPurpose::Benchmark,
+        };
+        let tel = get_or_create_telemetry(
+            transfer_id,
+            &offer.file_name,
+            offer.file_size,
+            TransferRole::Receiver,
+        );
+        let dest = temp_dir.path().to_path_buf();
+
+        let (r1, r2) = tokio::join!(
+            get_or_init_receive_session(&offer, &dest, &tel),
+            get_or_init_receive_session(&offer, &dest, &tel),
+        );
+        let s1 = r1.unwrap();
+        let s2 = r2.unwrap();
+        assert!(Arc::ptr_eq(&s1, &s2));
+        assert_eq!(std::fs::metadata(&s1.part_path).unwrap().len(), offer.file_size);
+        assert!(!RECEIVE_INIT_LOCKS.lock().contains_key(&transfer_id));
+
+        cancel_receive_session(transfer_id);
+        s1.disk_tx.close();
+        let handles = std::mem::take(&mut *s1.worker_handles.lock());
+        for h in handles {
+            let _ = h.await;
+        }
+        let _ = std::fs::remove_file(&s1.part_path);
+    }
 }

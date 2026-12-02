@@ -14,15 +14,22 @@ import com.turbotransfer.domain.model.TransferStatus
 import com.turbotransfer.service.TransferService
 import dagger.hilt.android.qualifiers.ApplicationContext
 import java.io.File
+import java.util.concurrent.ConcurrentHashMap
 import javax.inject.Inject
 import javax.inject.Singleton
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.emitAll
 import kotlinx.coroutines.flow.flow
-import kotlinx.coroutines.flow.flowOn
+import kotlinx.coroutines.flow.shareIn
+import kotlinx.coroutines.flow.transformWhile
 import uniffi.turbotransfer_core.FfiTransferRole
 import uniffi.turbotransfer_core.FfiTransferStatus
 import uniffi.turbotransfer_core.FfiTransportPreference
@@ -59,6 +66,28 @@ open class TransferRepositoryImpl(
 
     private val _isListeningFlow = MutableStateFlow(false)
     open val isListeningFlow: StateFlow<Boolean> = _isListeningFlow.asStateFlow()
+
+    private val _isReceiveArmedFlow = MutableStateFlow(false)
+    open val isReceiveArmedFlow: StateFlow<Boolean> = _isReceiveArmedFlow.asStateFlow()
+
+    private val _isReceiveYieldedForTxFlow = MutableStateFlow(false)
+    open val isReceiveYieldedForTxFlow: StateFlow<Boolean> = _isReceiveYieldedForTxFlow.asStateFlow()
+
+    private val _transportPrefFlow = MutableStateFlow(FfiTransportPreference.AUTOMATIC)
+    open val transportPrefFlow: StateFlow<FfiTransportPreference> = _transportPrefFlow.asStateFlow()
+
+    private val _activePeerNameFlow = MutableStateFlow("Nearby PC")
+    open val activePeerNameFlow: StateFlow<String> = _activePeerNameFlow.asStateFlow()
+
+    open fun setTransportPreference(pref: FfiTransportPreference) {
+        _transportPrefFlow.value = pref
+    }
+
+    open fun setActivePeerName(name: String) {
+        if (name.isNotBlank()) {
+            _activePeerNameFlow.value = name
+        }
+    }
 
     private val _batchQueueFlow = MutableStateFlow<List<SelectedFileInfo>>(emptyList())
     open val batchQueueFlow: StateFlow<List<SelectedFileInfo>> = _batchQueueFlow.asStateFlow()
@@ -112,10 +141,24 @@ open class TransferRepositoryImpl(
             filePath: String,
             address: String?,
             fileName: String?
+    ): Resource<String> = startTransfer(filePath, address, fileName, _transportPrefFlow.value)
+
+    open suspend fun startTransfer(
+            filePath: String,
+            address: String?,
+            fileName: String?,
+            transportPref: FfiTransportPreference
     ): Resource<String> {
-        // Ensure local receiver is stopped so port 9876 is released for outgoing USB/ADB tunnel
-        rustCoreDataSource?.stopReceiveMode()
-        _isListeningFlow.value = false
+        // Yield only the local TCP listener on port 9876 during outgoing TX;
+        // LocalOnlyHotspot stays alive so SSID/passphrase never rotate mid-session.
+        if (_isListeningFlow.value || _isReceiveArmedFlow.value) {
+            rustCoreDataSource?.stopReceiveMode()
+            _isListeningFlow.value = false
+            if (_isReceiveArmedFlow.value) {
+                _isReceiveYieldedForTxFlow.value = true
+                _receiveStatusFlow.value = "Paused while sending"
+            }
+        }
 
         val ds = rustCoreDataSource ?: return Resource.Error("RustCoreDataSource unavailable")
         val result =
@@ -123,7 +166,7 @@ open class TransferRepositoryImpl(
                         filePath = filePath,
                         fileName = fileName,
                         deviceId = null,
-                        transportPref = FfiTransportPreference.AUTOMATIC,
+                        transportPref = transportPref,
                         address = address?.ifBlank { null }
                 )
         return result.fold(
@@ -151,30 +194,83 @@ open class TransferRepositoryImpl(
         )
     }
 
-    open fun observeTransferProgress(transferId: String): Flow<TransferProgressInfo?> =
-            flow {
-                        transferLockManager?.acquireLocks()
-                        try {
-                            while (true) {
-                                val progress = rustCoreDataSource?.getProgress(transferId)
-                                emit(progress)
+    open suspend fun resumeArmedReceiveIfNeeded(destDir: String): Boolean {
+        if (!_isReceiveArmedFlow.value) return false
+        if (_isListeningFlow.value) {
+            _isReceiveYieldedForTxFlow.value = false
+            return true
+        }
+        val res = enterReceiveMode(destDir, "0.0.0.0:9876")
+        if (res is Resource.Success) {
+            _isReceiveYieldedForTxFlow.value = false
+            return true
+        }
+        return false
+    }
 
-                                if (progress == null ||
-                                                progress.status == TransferStatus.COMPLETED ||
-                                                progress.status == TransferStatus.FAILED ||
-                                                progress.status == TransferStatus.CANCELLED
-                                ) {
-                                    break
+    private val progressScope: CoroutineScope by lazy {
+        CoroutineScope(SupervisorJob() + (dispatcherProvider?.io ?: kotlinx.coroutines.Dispatchers.IO))
+    }
+    private val activeProgressFlows = ConcurrentHashMap<String, SharedFlow<TransferProgressInfo?>>()
+
+    private fun isTerminalProgress(progress: TransferProgressInfo?): Boolean =
+            progress == null ||
+                    progress.status == TransferStatus.COMPLETED ||
+                    progress.status == TransferStatus.FAILED ||
+                    progress.status == TransferStatus.CANCELLED
+
+    private fun createSharedProgressFlow(transferId: String): SharedFlow<TransferProgressInfo?> {
+        var sharedRef: SharedFlow<TransferProgressInfo?>? = null
+        val shared =
+                flow {
+                            transferLockManager?.acquireLocks()
+                            try {
+                                while (true) {
+                                    val progress = rustCoreDataSource?.getProgress(transferId)
+                                    emit(progress)
+                                    if (isTerminalProgress(progress)) {
+                                        break
+                                    }
+                                    delay(180)
                                 }
-                                delay(250)
+                            } finally {
+                                sharedRef?.let { activeProgressFlows.remove(transferId, it) }
+                                transferLockManager?.releaseLocks()
                             }
-                        } finally {
-                            transferLockManager?.releaseLocks()
                         }
-                    }
-                    .flowOn(dispatcherProvider?.io ?: kotlinx.coroutines.Dispatchers.IO)
+                        .shareIn(
+                                scope = progressScope,
+                                started =
+                                        SharingStarted.WhileSubscribed(
+                                                stopTimeoutMillis = 250L,
+                                                replayExpirationMillis = 0L
+                                        ),
+                                replay = 1
+                        )
+        sharedRef = shared
+        return shared
+    }
+
+    /**
+     * Shares one active core polling loop per transfer ID across all UI/service collectors so
+     * concurrent observers never multiply FFI mutex pressure or EMA speed distortion.
+     */
+    open fun observeTransferProgress(transferId: String): Flow<TransferProgressInfo?> = flow {
+        val shared =
+                activeProgressFlows.computeIfAbsent(transferId) { id ->
+                    createSharedProgressFlow(id)
+                }
+        emitAll(
+                shared.transformWhile { progress ->
+                    emit(progress)
+                    !isTerminalProgress(progress)
+                }
+        )
+    }
 
     open suspend fun enterReceiveMode(destDir: String, address: String?): Resource<String> {
+        _isReceiveArmedFlow.value = true
+        _isReceiveYieldedForTxFlow.value = false
         if (_isListeningFlow.value) {
             return Resource.Success(_receiveStatusFlow.value)
         }
@@ -189,19 +285,32 @@ open class TransferRepositoryImpl(
                 },
                 onFailure = { error ->
                     transferLockManager?.releaseLocks()
+                    _isReceiveArmedFlow.value = false
                     Resource.Error(error.message ?: "Failed to enter receive mode", error)
                 }
         )
     }
 
-    open suspend fun stopReceiveMode(): Boolean {
+    open suspend fun stopReceiveMode(): Boolean = yieldReceiveListener()
+
+    open suspend fun yieldReceiveListener(): Boolean {
         if (!_isListeningFlow.value) {
             return false
         }
         val stopped = rustCoreDataSource?.stopReceiveMode() ?: false
         transferLockManager?.releaseLocks()
         _isListeningFlow.value = false
-        _receiveStatusFlow.value = "Receive listener stopped"
+        _receiveStatusFlow.value = if (_isReceiveArmedFlow.value) "Paused while sending" else "Receive listener stopped"
+        return stopped
+    }
+
+    open suspend fun disarmReceiveMode(): Boolean {
+        _isReceiveArmedFlow.value = false
+        _isReceiveYieldedForTxFlow.value = false
+        val stopped = rustCoreDataSource?.stopReceiveMode() ?: false
+        transferLockManager?.releaseLocks()
+        _isListeningFlow.value = false
+        _receiveStatusFlow.value = "Idle"
         return stopped
     }
 
@@ -214,13 +323,64 @@ open class TransferRepositoryImpl(
         )
     }
 
-    open suspend fun resumeTransfer(transferId: String): Resource<String> {
+    open suspend fun resumeTransfer(transferId: String): Resource<String> =
+            resumeTransfer(transferId, _transportPrefFlow.value)
+
+    open suspend fun resumeTransfer(
+            transferId: String,
+            transportPref: FfiTransportPreference
+    ): Resource<String> {
+        if (_isListeningFlow.value || _isReceiveArmedFlow.value) {
+            rustCoreDataSource?.stopReceiveMode()
+            _isListeningFlow.value = false
+            if (_isReceiveArmedFlow.value) {
+                _isReceiveYieldedForTxFlow.value = true
+            }
+        }
         val ds = rustCoreDataSource ?: return Resource.Error("RustCoreDataSource unavailable")
-        val result = ds.resumeTransfer(transferId, FfiTransportPreference.AUTOMATIC)
+        val result = ds.resumeTransfer(transferId, transportPref)
         return result.fold(
-                onSuccess = { Resource.Success(it) },
+                onSuccess = { resumedId ->
+                    val summary = ds.getTransfers().firstOrNull { it.transferId == resumedId }
+                    if (summary != null) {
+                        val size = summary.fileSize.toLong()
+                        val saveDir = settingsLocalDataSource?.getReceiveDestDir() ?: "/sdcard/Download"
+                        val resolvedPath = File(saveDir, summary.fileName).absolutePath
+                        val session = TransferSession(
+                            transferId = resumedId,
+                            fileName = summary.fileName,
+                            fileSize = size,
+                            formattedSize = UriUtils.formatFileSize(size),
+                            filePath = resolvedPath,
+                            isOutgoing = summary.role == FfiTransferRole.SENDER
+                        )
+                        _activeSessionFlow.value = session
+                        if (context != null) {
+                            TransferService.start(context, resumedId)
+                        }
+                    }
+                    Resource.Success(resumedId)
+                },
                 onFailure = { Resource.Error(it.message ?: "Failed to resume transfer", it) }
         )
+    }
+
+    open suspend fun getResumableTransfers(): List<uniffi.turbotransfer_core.FfiTransferSummary> {
+        return rustCoreDataSource?.getTransfers()
+            ?.filter { it.status == FfiTransferStatus.PAUSED }
+            ?: emptyList()
+    }
+
+    open suspend fun discardPausedTransfer(transferId: String) {
+        rustCoreDataSource?.cancelTransfer(transferId)
+        val appFilesDir = context?.filesDir ?: return
+        try {
+            File(appFilesDir, "$transferId.meta.json").delete()
+        } catch (_: Exception) {}
+    }
+
+    open suspend fun getBottleneckReport(transferId: String): uniffi.turbotransfer_core.FfiBottleneckReport? {
+        return rustCoreDataSource?.getTransferBottleneckReport(transferId)
     }
 
     open suspend fun cancelTransfer(transferId: String): Resource<Unit> {
@@ -235,7 +395,7 @@ open class TransferRepositoryImpl(
 
     open suspend fun pollPendingIncomingTransfer(saveDir: String): TransferSession? {
         val ds = rustCoreDataSource ?: return null
-        val transfers = ds.getTransfers()
+        val transfers = ds.getActiveTransfers()
         val activeTransfer =
                 transfers.firstOrNull {
                     it.status == FfiTransferStatus.IN_PROGRESS &&

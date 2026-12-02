@@ -80,14 +80,38 @@ pub fn preallocate_file(file: &File, file_size: u64) -> std::io::Result<()> {
     // Always set logical size first — required for read_exact / file cursor operations to work
     file.set_len(file_size)?;
 
-    #[cfg(unix)]
-    {
-        use std::os::unix::io::AsRawFd;
-        let fd = file.as_raw_fd();
-        // Advisory: pre-allocate contiguous blocks to avoid fragmentation and random write stalls
-        let ret = unsafe { libc::posix_fallocate(fd, 0, file_size as libc::off_t) };
-        if ret != 0 && ret != libc::EOPNOTSUPP && ret != libc::EINVAL {
-            return Err(std::io::Error::from_raw_os_error(ret));
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    if let Ok(len) = libc::off_t::try_from(file_size) {
+        if len > 0 {
+            use std::os::unix::io::AsRawFd;
+            let fd = file.as_raw_fd();
+            // Use kernel fallocate(2) instead of posix_fallocate(3): filesystems without
+            // native extent allocation (e.g., ntfs-3g fuseblk, exfat) return EOPNOTSUPP
+            // instead of falling back to a blocking zero-fill write across the whole file.
+            let ret = unsafe { libc::fallocate(fd, 0, 0, len) };
+            if ret != 0 {
+                let err = std::io::Error::last_os_error();
+                match err.raw_os_error() {
+                    Some(code)
+                        if code == libc::EOPNOTSUPP
+                            || code == libc::EINVAL
+                            || code == libc::ENOSYS => {}
+                    _ => return Err(err),
+                }
+            }
+        }
+    }
+
+    #[cfg(all(unix, not(any(target_os = "linux", target_os = "android"))))]
+    if let Ok(len) = libc::off_t::try_from(file_size) {
+        if len > 0 {
+            use std::os::unix::io::AsRawFd;
+            let fd = file.as_raw_fd();
+            // Advisory: pre-allocate contiguous blocks to avoid fragmentation and random write stalls
+            let ret = unsafe { libc::posix_fallocate(fd, 0, len) };
+            if ret != 0 && ret != libc::EOPNOTSUPP && ret != libc::EINVAL {
+                return Err(std::io::Error::from_raw_os_error(ret));
+            }
         }
     }
 
@@ -256,5 +280,24 @@ mod tests {
         assert!(final_p.starts_with(dest));
         assert_eq!(final_p.file_name().unwrap(), "evil.sh");
         assert_eq!(part.file_name().unwrap(), "evil.sh.part");
+    }
+
+    #[test]
+    fn test_preallocate_file_empty_and_nonempty() {
+        let temp_dir = tempfile::tempdir().unwrap();
+
+        let empty_path = temp_dir.path().join("empty.bin");
+        let empty_file = open_sequential_write(&empty_path).unwrap();
+        preallocate_file(&empty_file, 0).unwrap();
+        assert_eq!(empty_file.metadata().unwrap().len(), 0);
+
+        let sized_path = temp_dir.path().join("sized.bin");
+        let sized_file = open_sequential_write(&sized_path).unwrap();
+        let target_len = 2 * 1024 * 1024u64;
+        preallocate_file(&sized_file, target_len).unwrap();
+        assert_eq!(sized_file.metadata().unwrap().len(), target_len);
+
+        write_at_offset(&sized_file, 1024 * 1024, b"PROBE").unwrap();
+        assert_eq!(sized_file.metadata().unwrap().len(), target_len);
     }
 }

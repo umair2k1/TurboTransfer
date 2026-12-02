@@ -22,5 +22,10 @@ data class TransferProgressInfo(
     val durationSeconds: Double = 0.0,
     val usbBytesTransferred: Long = 0L,
     val wifiBytesTransferred: Long = 0L,
+    val totalChunks: Int = 0,
+    val completedChunks: Int = 0,
+    val retryCount: Long = 0L,
+    val usbErrors: Long = 0L,
+    val wifiErrors: Long = 0L,
     val status: TransferStatus
 )

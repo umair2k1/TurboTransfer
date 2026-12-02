@@ -163,22 +163,49 @@ impl UsbTransport {
             None => devices.into_iter().find(|d| d.state == "device"),
         };
 
-        let active_serial = if let Some(dev) = target_device {
-            let _ = Self::setup_adb_forward(&dev.serial, config.local_port, config.remote_port);
-            // Verify and trigger Android receiver if not yet listening
-            if !Self::is_receiver_listening(&dev.serial, config.remote_port) {
-                let _ = Self::trigger_android_receive(&dev.serial);
-                for _ in 0..10 {
-                    tokio::time::sleep(Duration::from_millis(50)).await;
-                    if Self::is_receiver_listening(&dev.serial, config.remote_port) {
+        let mut active_serial = None;
+        if let Some(dev) = target_device {
+            let serial = dev.serial;
+            let local_port = config.local_port;
+            let remote_port = config.remote_port;
+            let mut listening = tokio::task::spawn_blocking({
+                let s = serial.clone();
+                move || {
+                    let _ = Self::setup_adb_forward(&s, local_port, remote_port);
+                    Self::is_receiver_listening(&s, remote_port)
+                }
+            })
+            .await
+            .unwrap_or(false);
+
+            if !listening {
+                let _ = tokio::task::spawn_blocking({
+                    let s = serial.clone();
+                    move || Self::trigger_android_receive(&s)
+                })
+                .await;
+                for _ in 0..20 {
+                    tokio::time::sleep(Duration::from_millis(150)).await;
+                    listening = tokio::task::spawn_blocking({
+                        let s = serial.clone();
+                        move || Self::is_receiver_listening(&s, remote_port)
+                    })
+                    .await
+                    .unwrap_or(false);
+                    if listening {
                         break;
                     }
                 }
             }
-            Some(dev.serial)
-        } else {
-            None
-        };
+
+            if !listening {
+                return Err(TransportError::Disconnected(format!(
+                    "Android receiver on device {} is not listening on port {}",
+                    serial, remote_port
+                )));
+            }
+            active_serial = Some(serial);
+        }
 
         let target_addr = format!("127.0.0.1:{}", config.local_port);
         let stream = match TcpStream::connect(&target_addr).await {

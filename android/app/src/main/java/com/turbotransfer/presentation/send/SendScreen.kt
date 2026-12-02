@@ -413,7 +413,7 @@ fun SendScreen(viewModel: SendViewModel = hiltViewModel(), onNavigateToTransfer:
                                     }
                                 },
                                 modifier = Modifier.fillMaxWidth().height(52.dp),
-                                enabled = uiState.transferQueue.isNotEmpty(),
+                                enabled = uiState.transferQueue.isNotEmpty() && !uiState.isQueueRunning,
                                 shape = RoundedCornerShape(16.dp)
                         ) {
                             Icon(
@@ -475,6 +475,7 @@ fun SendScreen(viewModel: SendViewModel = hiltViewModel(), onNavigateToTransfer:
                                         }
                                     },
                                     modifier = Modifier.fillMaxWidth().height(48.dp),
+                                    enabled = !uiState.isQueueRunning,
                                     shape = RoundedCornerShape(14.dp)
                             ) {
                                 Icon(

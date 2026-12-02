@@ -6,6 +6,7 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.turbotransfer.UriUtils
 import com.turbotransfer.core.common.Resource
+import com.turbotransfer.domain.model.BottleneckFormatter
 import com.turbotransfer.domain.model.HistoryItem
 import com.turbotransfer.domain.model.TransferProgressInfo
 import com.turbotransfer.domain.model.TransferStatus
@@ -47,6 +48,12 @@ class TransferViewModel @Inject constructor(
         }
 
         viewModelScope.launch {
+            transferRepository.activePeerNameFlow.collect { name ->
+                _uiState.update { it.copy(peerName = name) }
+            }
+        }
+
+        viewModelScope.launch {
             transferRepository.activeSessionFlow.collectLatest { session ->
                 _uiState.update { it.copy(activeSession = session) }
                 if (session != null) {
@@ -56,7 +63,8 @@ class TransferViewModel @Inject constructor(
                         it.copy(
                             peakTotalSpeed = 0.0,
                             peakUsbSpeed = 0.0,
-                            peakWifiSpeed = 0.0
+                            peakWifiSpeed = 0.0,
+                            lastBottleneckReport = null
                         )
                     }
 
@@ -124,6 +132,7 @@ class TransferViewModel @Inject constructor(
             val saveDir = settingsRepository.getReceiveDestDir()
             val finalPath = session.filePath.ifBlank { File(saveDir, progress.fileName).absolutePath }
 
+            val peerName = _uiState.value.peerName
             val item = HistoryItem(
                 id = session.transferId,
                 fileName = session.fileName.ifBlank { progress.fileName },
@@ -140,6 +149,7 @@ class TransferViewModel @Inject constructor(
                 wifiSpeedMBps = avgWifiSpeed,
                 peakUsbSpeedMBps = _uiState.value.peakUsbSpeed,
                 peakWifiSpeedMBps = _uiState.value.peakWifiSpeed,
+                peerName = peerName,
                 status = "Completed"
             )
 
@@ -154,6 +164,23 @@ class TransferViewModel @Inject constructor(
             val verb = if (session.isOutgoing) "Sent" else "Received"
             historyRepository.addTransferRecord(item)
             _uiState.update { it.copy(userMessage = "$verb ${item.fileName} successfully!") }
+
+            // Fetch real L3 bottleneck diagnosis from Rust telemetry for Verdict & Activity
+            viewModelScope.launch {
+                val report = transferRepository.getBottleneckReport(session.transferId)
+                if (report != null) {
+                    val insight = BottleneckFormatter.summarize(report, peerName)
+                    val updatedItem = item.copy(bottleneckSummary = insight.headline)
+                    historyRepository.addTransferRecord(updatedItem)
+                    _uiState.update { cur ->
+                        if (cur.lastCompletedItem?.id == item.id) {
+                            cur.copy(lastCompletedItem = updatedItem, lastBottleneckReport = report)
+                        } else {
+                            cur
+                        }
+                    }
+                }
+            }
         } else if (progress.status == TransferStatus.FAILED || progress.status == TransferStatus.CANCELLED) {
             val saveDir = settingsRepository.getReceiveDestDir()
             val finalPath = session.filePath.ifBlank { File(saveDir, progress.fileName).absolutePath }

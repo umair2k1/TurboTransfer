@@ -53,6 +53,9 @@ pub struct ActiveTransferRecord {
     pub wifi_bytes_transferred: Arc<AtomicU64>,
     pub completed_chunks: Arc<AtomicU32>,
     pub total_chunks: u32,
+    pub retry_count: Arc<AtomicU64>,
+    pub usb_errors: Arc<AtomicU64>,
+    pub wifi_errors: Arc<AtomicU64>,
     pub start_time: std::time::Instant,
     pub end_time: Mutex<Option<std::time::Instant>>,
     pub role: TransferRole,
@@ -232,6 +235,9 @@ pub fn register_active_transfer_with_path(
             wifi_bytes_transferred: Arc::new(AtomicU64::new(0)),
             completed_chunks: Arc::new(AtomicU32::new(initial_chunks)),
             total_chunks,
+            retry_count: Arc::new(AtomicU64::new(0)),
+            usb_errors: Arc::new(AtomicU64::new(0)),
+            wifi_errors: Arc::new(AtomicU64::new(0)),
             start_time: now,
             end_time: Mutex::new(None),
             role,
@@ -277,6 +283,9 @@ pub fn set_transfer_actor_handle(transfer_id: Uuid, handle: MetaActorHandle) {
                 wifi_bytes_transferred: Arc::new(AtomicU64::new(0)),
                 completed_chunks: Arc::new(AtomicU32::new(0)),
                 total_chunks: 0,
+                retry_count: Arc::new(AtomicU64::new(0)),
+                usb_errors: Arc::new(AtomicU64::new(0)),
+                wifi_errors: Arc::new(AtomicU64::new(0)),
                 start_time: now,
                 end_time: Mutex::new(None),
                 role: TransferRole::Sender,
@@ -374,7 +383,7 @@ pub fn get_progress(transfer_id: Uuid) -> Option<TransferProgress> {
 
     if !is_terminal {
         let delta_t = now.duration_since(*last_time).as_secs_f64();
-        if delta_t >= 0.30 {
+        if delta_t >= 0.15 {
             let delta_b = bytes.saturating_sub(*last_bytes) as f64;
             let delta_usb = usb_bytes.saturating_sub(*last_usb_bytes) as f64;
             let delta_wifi = wifi_bytes.saturating_sub(*last_wifi_bytes) as f64;
@@ -547,6 +556,25 @@ pub fn get_progress(transfer_id: Uuid) -> Option<TransferProgress> {
         }
     };
 
+    if let Some(telemetry) = crate::util::telemetry::get_telemetry(transfer_id) {
+        let channels = telemetry.channels.lock();
+        let mut retries = 0u64;
+        let mut usb_errs = 0u64;
+        let mut wifi_errs = 0u64;
+        for (name, tracker) in channels.iter() {
+            retries += tracker.nacks;
+            let lower = name.to_lowercase();
+            if lower.contains("usb") {
+                usb_errs += tracker.disconnects;
+            } else if lower.contains("wi-fi") || lower.contains("wifi") || lower.contains("5g") {
+                wifi_errs += tracker.disconnects;
+            }
+        }
+        record.retry_count.store(retries, Ordering::Relaxed);
+        record.usb_errors.store(usb_errs, Ordering::Relaxed);
+        record.wifi_errors.store(wifi_errs, Ordering::Relaxed);
+    }
+
     Some(TransferProgress {
         transfer_id: record.transfer_id,
         file_name: record.file_name.clone(),
@@ -562,35 +590,41 @@ pub fn get_progress(transfer_id: Uuid) -> Option<TransferProgress> {
         wifi_bytes_transferred: wifi_bytes,
         total_chunks: record.total_chunks,
         completed_chunks: chunks,
-        retry_count: 0,
-        usb_errors: 0,
-        wifi_errors: 0,
+        retry_count: record.retry_count.load(Ordering::Relaxed),
+        usb_errors: record.usb_errors.load(Ordering::Relaxed),
+        wifi_errors: record.wifi_errors.load(Ordering::Relaxed),
         status,
     })
 }
 
-/// Returns current (actively transferring), resumable (incomplete), and completed transfer summaries (§7).
-pub fn get_transfers() -> Vec<TransferSummary> {
+fn record_to_summary(r: &ActiveTransferRecord) -> TransferSummary {
+    TransferSummary {
+        transfer_id: r.transfer_id,
+        file_name: r.file_name.clone(),
+        file_size: r.file_size,
+        status: *r.status.lock(),
+        role: r.role,
+    }
+}
+
+/// Returns only in-memory active/recent transfers without scanning `.meta.json` files on disk.
+pub fn get_active_transfers() -> Vec<TransferSummary> {
     let registry = get_registry();
     let map = registry.transfers.lock();
+    map.values().map(record_to_summary).collect()
+}
 
-    let mut summaries: HashMap<Uuid, TransferSummary> = HashMap::new();
+/// Returns current (actively transferring), resumable (incomplete), and completed transfer summaries (§7).
+pub fn get_transfers() -> Vec<TransferSummary> {
+    let mut summaries: HashMap<Uuid, TransferSummary> = {
+        let registry = get_registry();
+        let map = registry.transfers.lock();
+        map.values()
+            .map(|r| (r.transfer_id, record_to_summary(r)))
+            .collect()
+    };
 
-    // 1. Add active in-memory transfers
-    for r in map.values() {
-        summaries.insert(
-            r.transfer_id,
-            TransferSummary {
-                transfer_id: r.transfer_id,
-                file_name: r.file_name.clone(),
-                file_size: r.file_size,
-                status: *r.status.lock(),
-                role: r.role,
-            },
-        );
-    }
-
-    // 2. Scan disk metadata files (only .meta.json, ignore large telemetry .json logs)
+    // Scan disk metadata outside the registry lock to keep hot progress updates unblocked.
     let dir = super::sender::default_data_dir();
     if let Ok(entries) = std::fs::read_dir(dir) {
         for entry in entries.flatten() {
@@ -628,4 +662,27 @@ pub fn get_transfers() -> Vec<TransferSummary> {
     }
 
     summaries.into_values().collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_get_active_transfers_returns_in_memory_record() {
+        let tid = Uuid::new_v4();
+        register_active_transfer(
+            tid,
+            "in_mem_only.bin".to_string(),
+            4096,
+            TransferRole::Receiver,
+            1,
+            "USB".to_string(),
+        );
+        let active = get_active_transfers();
+        let found = active.iter().find(|s| s.transfer_id == tid);
+        assert!(found.is_some());
+        assert_eq!(found.unwrap().status, TransferStatus::InProgress);
+        remove_active_transfer(tid);
+    }
 }

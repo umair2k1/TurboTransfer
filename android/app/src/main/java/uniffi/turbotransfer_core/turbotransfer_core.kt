@@ -776,6 +776,12 @@ internal open class UniffiVTableCallbackInterfaceFfiCalibrationProgressCallback(
 
 
 
+
+
+
+
+
+
 // A JNA Library to expose the extern-C FFI definitions.
 // This is an implementation detail which will be called internally by the public API.
 
@@ -804,6 +810,8 @@ internal interface UniffiLib : Library {
     ): RustBuffer.ByValue
     fun uniffi_turbotransfer_core_fn_func_export_transfer_logs(`transferId`: RustBuffer.ByValue,`outputDir`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
+    fun uniffi_turbotransfer_core_fn_func_get_active_transfers(uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
     fun uniffi_turbotransfer_core_fn_func_get_devices(uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     fun uniffi_turbotransfer_core_fn_func_get_progress(`transferId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
@@ -824,6 +832,8 @@ internal interface UniffiLib : Library {
     ): RustBuffer.ByValue
     fun uniffi_turbotransfer_core_fn_func_pause_transfer(`transferId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): Unit
+    fun uniffi_turbotransfer_core_fn_func_probe_peer_hello(`address`: RustBuffer.ByValue,`timeoutMs`: Int,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
     fun uniffi_turbotransfer_core_fn_func_resume_transfer(`transferId`: RustBuffer.ByValue,`transportPref`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     fun uniffi_turbotransfer_core_fn_func_run_benchmark(`targetDeviceId`: RustBuffer.ByValue,`address`: RustBuffer.ByValue,`transportPref`: RustBuffer.ByValue,`sizeMb`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
@@ -831,6 +841,8 @@ internal interface UniffiLib : Library {
     fun uniffi_turbotransfer_core_fn_func_run_calibration(`targetDeviceId`: RustBuffer.ByValue,`address`: RustBuffer.ByValue,`callback`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     fun uniffi_turbotransfer_core_fn_func_set_data_directory(`path`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): Unit
+    fun uniffi_turbotransfer_core_fn_func_set_local_device_name(`name`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): Unit
     fun uniffi_turbotransfer_core_fn_func_set_temp_directory(`path`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): Unit
@@ -960,6 +972,8 @@ internal interface UniffiLib : Library {
     ): Short
     fun uniffi_turbotransfer_core_checksum_func_export_transfer_logs(
     ): Short
+    fun uniffi_turbotransfer_core_checksum_func_get_active_transfers(
+    ): Short
     fun uniffi_turbotransfer_core_checksum_func_get_devices(
     ): Short
     fun uniffi_turbotransfer_core_checksum_func_get_progress(
@@ -980,6 +994,8 @@ internal interface UniffiLib : Library {
     ): Short
     fun uniffi_turbotransfer_core_checksum_func_pause_transfer(
     ): Short
+    fun uniffi_turbotransfer_core_checksum_func_probe_peer_hello(
+    ): Short
     fun uniffi_turbotransfer_core_checksum_func_resume_transfer(
     ): Short
     fun uniffi_turbotransfer_core_checksum_func_run_benchmark(
@@ -987,6 +1003,8 @@ internal interface UniffiLib : Library {
     fun uniffi_turbotransfer_core_checksum_func_run_calibration(
     ): Short
     fun uniffi_turbotransfer_core_checksum_func_set_data_directory(
+    ): Short
+    fun uniffi_turbotransfer_core_checksum_func_set_local_device_name(
     ): Short
     fun uniffi_turbotransfer_core_checksum_func_set_temp_directory(
     ): Short
@@ -1028,6 +1046,9 @@ private fun uniffiCheckApiChecksums(lib: UniffiLib) {
     if (lib.uniffi_turbotransfer_core_checksum_func_export_transfer_logs() != 40795.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if (lib.uniffi_turbotransfer_core_checksum_func_get_active_transfers() != 41375.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if (lib.uniffi_turbotransfer_core_checksum_func_get_devices() != 21628.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
@@ -1058,6 +1079,9 @@ private fun uniffiCheckApiChecksums(lib: UniffiLib) {
     if (lib.uniffi_turbotransfer_core_checksum_func_pause_transfer() != 57812.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if (lib.uniffi_turbotransfer_core_checksum_func_probe_peer_hello() != 2449.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if (lib.uniffi_turbotransfer_core_checksum_func_resume_transfer() != 47857.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
@@ -1068,6 +1092,9 @@ private fun uniffiCheckApiChecksums(lib: UniffiLib) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_turbotransfer_core_checksum_func_set_data_directory() != 5757.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_turbotransfer_core_checksum_func_set_local_device_name() != 21867.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_turbotransfer_core_checksum_func_set_temp_directory() != 7115.toShort()) {
@@ -2889,6 +2916,15 @@ public object FfiConverterSequenceTypeFfiTransferSummary: FfiConverterRustBuffer
     )
     }
     
+ fun `getActiveTransfers`(): List<FfiTransferSummary> {
+            return FfiConverterSequenceTypeFfiTransferSummary.lift(
+    uniffiRustCall() { _status ->
+    UniffiLib.INSTANCE.uniffi_turbotransfer_core_fn_func_get_active_transfers(
+        _status)
+}
+    )
+    }
+    
  fun `getDevices`(): List<FfiDeviceInfo> {
             return FfiConverterSequenceTypeFfiDeviceInfo.lift(
     uniffiRustCall() { _status ->
@@ -2977,6 +3013,15 @@ public object FfiConverterSequenceTypeFfiTransferSummary: FfiConverterRustBuffer
 }
     
     
+ fun `probePeerHello`(`address`: kotlin.String, `timeoutMs`: kotlin.UInt): kotlin.String? {
+            return FfiConverterOptionalString.lift(
+    uniffiRustCall() { _status ->
+    UniffiLib.INSTANCE.uniffi_turbotransfer_core_fn_func_probe_peer_hello(
+        FfiConverterString.lower(`address`),FfiConverterUInt.lower(`timeoutMs`),_status)
+}
+    )
+    }
+    
 
     @Throws(FfiTransferException::class) fun `resumeTransfer`(`transferId`: kotlin.String, `transportPref`: FfiTransportPreference): FfiTransferHandle {
             return FfiConverterTypeFfiTransferHandle.lift(
@@ -3012,6 +3057,14 @@ public object FfiConverterSequenceTypeFfiTransferSummary: FfiConverterRustBuffer
     uniffiRustCall() { _status ->
     UniffiLib.INSTANCE.uniffi_turbotransfer_core_fn_func_set_data_directory(
         FfiConverterString.lower(`path`),_status)
+}
+    
+    
+ fun `setLocalDeviceName`(`name`: kotlin.String)
+        = 
+    uniffiRustCall() { _status ->
+    UniffiLib.INSTANCE.uniffi_turbotransfer_core_fn_func_set_local_device_name(
+        FfiConverterString.lower(`name`),_status)
 }
     
     

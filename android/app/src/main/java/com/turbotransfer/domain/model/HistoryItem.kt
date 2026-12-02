@@ -16,5 +16,7 @@ data class HistoryItem(
     val wifiSpeedMBps: Double = 0.0, // Average Wi-Fi speed
     val peakUsbSpeedMBps: Double = 0.0, // Peak USB speed
     val peakWifiSpeedMBps: Double = 0.0, // Peak Wi-Fi speed
+    val peerName: String = "",
+    val bottleneckSummary: String = "",
     val status: String // Completed, Failed, Cancelled
 )

@@ -4,10 +4,11 @@ use uuid::Uuid;
 use crate::manifest::{TransferRole, TransferStatus};
 use crate::transfer::api::{
     cancel_transfer as api_cancel_transfer, enter_receive_mode as api_enter_receive_mode,
-    get_devices as api_get_devices, get_progress as api_get_progress,
-    get_transfers as api_get_transfers, leave_receive_mode as api_leave_receive_mode,
-    pause_transfer as api_pause_transfer, resume_transfer as api_resume_transfer,
-    start_transfer as api_start_transfer, TransportPreference as ApiTransportPreference,
+    get_active_transfers as api_get_active_transfers, get_devices as api_get_devices,
+    get_progress as api_get_progress, get_transfers as api_get_transfers,
+    leave_receive_mode as api_leave_receive_mode, pause_transfer as api_pause_transfer,
+    resume_transfer as api_resume_transfer, start_transfer as api_start_transfer,
+    TransportPreference as ApiTransportPreference,
 };
 
 #[derive(uniffi::Enum)]
@@ -642,17 +643,29 @@ pub fn get_devices() -> Vec<FfiDeviceInfo> {
         .collect()
 }
 
+fn to_ffi_summary(t: crate::transfer::api::TransferSummary) -> FfiTransferSummary {
+    FfiTransferSummary {
+        transfer_id: t.transfer_id.to_string(),
+        file_name: t.file_name,
+        file_size: t.file_size,
+        status: t.status.into(),
+        role: t.role.into(),
+    }
+}
+
+#[uniffi::export]
+pub fn get_active_transfers() -> Vec<FfiTransferSummary> {
+    api_get_active_transfers()
+        .into_iter()
+        .map(to_ffi_summary)
+        .collect()
+}
+
 #[uniffi::export]
 pub fn get_transfers() -> Vec<FfiTransferSummary> {
     api_get_transfers()
         .into_iter()
-        .map(|t| FfiTransferSummary {
-            transfer_id: t.transfer_id.to_string(),
-            file_name: t.file_name,
-            file_size: t.file_size,
-            status: t.status.into(),
-            role: t.role.into(),
-        })
+        .map(to_ffi_summary)
         .collect()
 }
 
@@ -713,4 +726,17 @@ pub fn get_saved_calibration(target_key: String) -> Option<FfiSavedCalibrationCo
 #[uniffi::export]
 pub fn clear_saved_calibration(target_key: String) {
     let _ = crate::benchmark::config_store::clear_saved_calibration(&target_key);
+}
+
+#[uniffi::export]
+pub fn set_local_device_name(name: String) {
+    crate::transfer::api::set_local_device_name(name);
+}
+
+#[uniffi::export]
+pub fn probe_peer_hello(address: String, timeout_ms: u32) -> Option<String> {
+    get_runtime().block_on(crate::transfer::api::probe_peer_hello(
+        &address,
+        timeout_ms as u64,
+    ))
 }

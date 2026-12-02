@@ -301,4 +301,44 @@ class SendViewModelTest {
         assertTrue(viewModel.uiState.value.transferQueue.isEmpty())
         assertFalse(viewModel.uiState.value.isQueueRunning)
     }
+
+    @Test
+    fun testDuplicateStartBatchTransferIgnoredWhileRunning() = runTest(testDispatcher) {
+        val file = SelectedFileInfo(
+            path = "/storage/emulated/0/movie.mp4",
+            displayName = "movie.mp4",
+            sizeBytes = 1048576L,
+            formattedSize = "1.0 MB",
+            category = FileCategory.VIDEO
+        )
+
+        viewModel.addFilesToQueue(listOf(file))
+        viewModel.startBatchTransfer("192.168.1.50:9876") {}
+        assertTrue(viewModel.uiState.value.isQueueRunning)
+
+        // Rapid second tap while connecting / active must be ignored
+        viewModel.startBatchTransfer("192.168.1.50:9876") {}
+        advanceUntilIdle()
+
+        assertEquals(1, fakeTransferRepo.startedTransfers.size)
+
+        val progressFlow = fakeTransferRepo.progressFlowMap["tx-1"]!!
+        progressFlow.emit(
+            TransferProgressInfo(
+                transferId = "tx-1",
+                fileName = "movie.mp4",
+                bytesTransferred = 1048576L,
+                fileSize = 1048576L,
+                percent = 100.0,
+                aggregateSpeedMBps = 25.0,
+                usbSpeedMBps = 25.0,
+                wifiSpeedMBps = 0.0,
+                etaSeconds = 0L,
+                status = TransferStatus.COMPLETED
+            )
+        )
+        advanceUntilIdle()
+
+        assertFalse(viewModel.uiState.value.isQueueRunning)
+    }
 }

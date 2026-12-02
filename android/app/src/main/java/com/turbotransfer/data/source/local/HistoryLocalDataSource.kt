@@ -58,6 +58,8 @@ class HistoryLocalDataSource @Inject constructor(
                         wifiSpeedMBps = obj.optDouble("wifiSpeedMBps", 0.0),
                         peakUsbSpeedMBps = obj.optDouble("peakUsbSpeedMBps", obj.optDouble("usbSpeedMBps", 0.0)),
                         peakWifiSpeedMBps = obj.optDouble("peakWifiSpeedMBps", obj.optDouble("wifiSpeedMBps", 0.0)),
+                        peerName = obj.optString("peerName", ""),
+                        bottleneckSummary = obj.optString("bottleneckSummary", ""),
                         status = obj.optString("status", "Completed")
                     )
                 )
@@ -99,6 +101,8 @@ class HistoryLocalDataSource @Inject constructor(
                     put("wifiSpeedMBps", item.wifiSpeedMBps)
                     put("peakUsbSpeedMBps", item.peakUsbSpeedMBps)
                     put("peakWifiSpeedMBps", item.peakWifiSpeedMBps)
+                    put("peerName", item.peerName)
+                    put("bottleneckSummary", item.bottleneckSummary)
                     put("status", item.status)
                 }
                 arr.put(obj)
