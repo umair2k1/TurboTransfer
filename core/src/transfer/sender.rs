@@ -190,6 +190,192 @@ pub fn prepare_send_mode() {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EndpointFilter {
+    All,
+    UsbOnly,
+    WifiOnly,
+}
+
+fn push_classified_tcp(
+    transport: TcpTransport,
+    clean_addr: &str,
+    stream_idx: usize,
+    is_usb: bool,
+    transports: &mut Vec<(Box<dyn Transport>, bool)>,
+    transport_names: &mut Vec<String>,
+) {
+    let is_adb_tunnel = crate::transport::is_loopback_endpoint(clean_addr);
+    transports.push((Box::new(transport), is_usb));
+    let label = if is_usb {
+        if is_adb_tunnel {
+            "USB (ADB Tunnel)".to_string()
+        } else {
+            format!("USB (RNDIS Stream #{})", stream_idx)
+        }
+    } else {
+        format!("5 GHz Wi-Fi Direct (Stream #{})", stream_idx)
+    };
+    transport_names.push(label);
+}
+
+#[cfg(any(target_os = "android", test))]
+fn parse_wifi_arp_ips(arp_content: &str) -> Vec<String> {
+    let mut addrs = Vec::new();
+    for line in arp_content.lines().skip(1) {
+        let parts: Vec<&str> = line.split_whitespace().collect();
+        if parts.len() < 6 {
+            continue;
+        }
+        let ip = parts[0];
+        let flags = parts[2];
+        let mac = parts[3];
+        let dev = parts[5];
+        if ip.is_empty()
+            || !ip.contains('.')
+            || flags == "0x0"
+            || mac == "00:00:00:00:00:00"
+            || !crate::transport::is_wifi_interface_name(dev)
+        {
+            continue;
+        }
+        let addr = format!("{}:9876", ip);
+        if !addrs.contains(&addr) {
+            addrs.push(addr);
+        }
+    }
+    addrs
+}
+
+async fn connect_tcp_maybe_timed(addr: &str, timeout_ms: Option<u64>) -> Option<TcpTransport> {
+    if let Some(ms) = timeout_ms {
+        tokio::time::timeout(
+            tokio::time::Duration::from_millis(ms),
+            TcpTransport::connect(addr),
+        )
+        .await
+        .ok()
+        .and_then(Result::ok)
+    } else {
+        TcpTransport::connect(addr).await.ok()
+    }
+}
+
+async fn connect_explicit_endpoints(
+    explicit_addr: &str,
+    stream_count: usize,
+    timeout_ms: Option<u64>,
+    multi_rndis_streams: bool,
+    filter: EndpointFilter,
+    transports: &mut Vec<(Box<dyn Transport>, bool)>,
+    transport_names: &mut Vec<String>,
+) -> (bool, bool) {
+    let mut usb_connected = false;
+    let mut wifi_connected = false;
+
+    for single_addr in explicit_addr.split(',') {
+        let trimmed = single_addr.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let clean_addr = trimmed.split(['#', '?']).next().unwrap_or(trimmed).trim();
+        let hint_is_usb = crate::transport::is_usb_endpoint_hint(trimmed);
+        if filter == EndpointFilter::WifiOnly && hint_is_usb {
+            continue;
+        }
+        let is_adb_tunnel = crate::transport::is_loopback_endpoint(clean_addr);
+
+        if hint_is_usb {
+            let usb_stream_count = if !multi_rndis_streams || is_adb_tunnel {
+                1
+            } else {
+                2
+            };
+            for s_idx in 1..=usb_stream_count {
+                if let Some(t) = connect_tcp_maybe_timed(clean_addr, timeout_ms).await {
+                    push_classified_tcp(t, clean_addr, s_idx, true, transports, transport_names);
+                    usb_connected = true;
+                } else if s_idx == 1 {
+                    break;
+                }
+            }
+        } else {
+            let max_streams = if filter == EndpointFilter::UsbOnly {
+                if multi_rndis_streams {
+                    2
+                } else {
+                    1
+                }
+            } else {
+                stream_count
+            };
+            for stream_idx in 1..=max_streams {
+                let Some(t) = connect_tcp_maybe_timed(clean_addr, timeout_ms).await else {
+                    if stream_idx == 1 {
+                        break;
+                    }
+                    continue;
+                };
+                let is_usb = crate::transport::classify_tcp_is_usb(
+                    t.local_addr(),
+                    t.peer_addr(),
+                    Some(trimmed),
+                );
+                if (filter == EndpointFilter::UsbOnly && !is_usb)
+                    || (filter == EndpointFilter::WifiOnly && is_usb)
+                {
+                    break;
+                }
+                push_classified_tcp(t, clean_addr, stream_idx, is_usb, transports, transport_names);
+                if is_usb {
+                    usb_connected = true;
+                    let max_usb_streams = if !multi_rndis_streams || is_adb_tunnel {
+                        1
+                    } else {
+                        2
+                    };
+                    if stream_idx >= max_usb_streams {
+                        break;
+                    }
+                } else {
+                    wifi_connected = true;
+                }
+            }
+        }
+    }
+
+    (usb_connected, wifi_connected)
+}
+
+async fn probe_hotspot_wifi_streams(
+    probe_ips: &[String],
+    stream_count: usize,
+    timeout_ms: u64,
+    transports: &mut Vec<(Box<dyn Transport>, bool)>,
+    transport_names: &mut Vec<String>,
+) -> bool {
+    for hotspot_ip in probe_ips {
+        let mut connected_any = false;
+        for stream_idx in 1..=stream_count {
+            let Some(t) = connect_tcp_maybe_timed(hotspot_ip, Some(timeout_ms)).await else {
+                if stream_idx == 1 {
+                    break;
+                }
+                continue;
+            };
+            if crate::transport::classify_tcp_is_usb(t.local_addr(), t.peer_addr(), Some(hotspot_ip)) {
+                break;
+            }
+            push_classified_tcp(t, hotspot_ip, stream_idx, false, transports, transport_names);
+            connected_any = true;
+        }
+        if connected_any {
+            return true;
+        }
+    }
+    false
+}
+
 /// Connects all available transport channels according to the preference and network environment.
 pub async fn resolve_and_connect_transports(
     transport_pref: TransportPreference,
@@ -206,8 +392,6 @@ pub async fn resolve_and_connect_transports_with_streams(
     let stream_count = wifi_stream_count
         .unwrap_or(DEFAULT_WIFI_PARALLEL_STREAMS)
         .max(1);
-    let addr_default = DEFAULT_LOOPBACK_ADDR.to_string();
-    let addr = address.unwrap_or(&addr_default);
     let mut transports: Vec<(Box<dyn Transport>, bool)> = Vec::new();
     let mut transport_names: Vec<String> = Vec::new();
 
@@ -318,30 +502,81 @@ pub async fn resolve_and_connect_transports_with_streams(
 
     match transport_pref {
         TransportPreference::UsbOnly => {
-            let clean_addr = addr.split(['#', '?']).next().unwrap_or(addr).trim();
-            if let Ok(t) = TcpTransport::connect(clean_addr).await {
-                transports.push((Box::new(t), true));
-                transport_names.push("USB (ADB Tunnel)".to_string());
-            } else {
-                let config = UsbTransportConfig::new(9876, 9876);
-                let t = UsbTransport::connect(config).await?;
-                transports.push((Box::new(t), true));
-                transport_names.push("USB (ADB Tunnel)".to_string());
+            if let Some(explicit_addr) = address {
+                connect_explicit_endpoints(
+                    explicit_addr,
+                    1,
+                    Some(800),
+                    true,
+                    EndpointFilter::UsbOnly,
+                    &mut transports,
+                    &mut transport_names,
+                )
+                .await;
+            }
+            if transports.is_empty() {
+                if let Some(t) = connect_tcp_maybe_timed(DEFAULT_LOOPBACK_ADDR, Some(800)).await {
+                    transports.push((Box::new(t), true));
+                    transport_names.push("USB (ADB Tunnel)".to_string());
+                } else {
+                    #[cfg(not(target_os = "android"))]
+                    {
+                        let config = UsbTransportConfig::new(9876, 9876);
+                        let t = UsbTransport::connect(config).await?;
+                        transports.push((Box::new(t), true));
+                        transport_names.push("USB (ADB Tunnel)".to_string());
+                    }
+                    #[cfg(target_os = "android")]
+                    {
+                        return Err(TransferSessionError::Transport(
+                            crate::transport::TransportError::Disconnected(
+                                "Failed to connect over USB".into(),
+                            ),
+                        ));
+                    }
+                }
             }
         }
         TransportPreference::WifiDirectOnly => {
             if let Some(explicit_addr) = address {
-                for stream_idx in 1..=stream_count {
-                    if let Ok(transport) = TcpTransport::connect(explicit_addr).await {
-                        transports.push((Box::new(transport), false));
-                        transport_names
-                            .push(format!("5 GHz Wi-Fi Direct (Stream #{})", stream_idx));
+                connect_explicit_endpoints(
+                    explicit_addr,
+                    stream_count,
+                    Some(800),
+                    false,
+                    EndpointFilter::WifiOnly,
+                    &mut transports,
+                    &mut transport_names,
+                )
+                .await;
+                if transports.is_empty() && targets_explicit_custom_port && !explicit_addr.contains(',') {
+                    let clean_addr = explicit_addr.split(['#', '?']).next().unwrap_or(explicit_addr).trim();
+                    let has_usb_tag = explicit_addr
+                        .split_once(['#', '?'])
+                        .is_some_and(|(_, tag)| tag.to_ascii_lowercase().contains("usb"));
+                    if !has_usb_tag {
+                        for stream_idx in 1..=stream_count {
+                            if let Some(t) = connect_tcp_maybe_timed(clean_addr, Some(800)).await {
+                                push_classified_tcp(
+                                    t,
+                                    clean_addr,
+                                    stream_idx,
+                                    false,
+                                    &mut transports,
+                                    &mut transport_names,
+                                );
+                            } else if stream_idx == 1 {
+                                break;
+                            }
+                        }
                     }
                 }
                 if transports.is_empty() {
-                    let transport = TcpTransport::connect(explicit_addr).await?;
-                    transports.push((Box::new(transport), false));
-                    transport_names.push("5 GHz Wi-Fi Direct".to_string());
+                    return Err(TransferSessionError::Transport(
+                        crate::transport::TransportError::Disconnected(
+                            "Failed to connect over Wi-Fi Direct".into(),
+                        ),
+                    ));
                 }
             } else {
                 let config = WifiDirectTransport::discover_android_hotspot(None)
@@ -374,51 +609,20 @@ pub async fn resolve_and_connect_transports_with_streams(
             }
         }
         TransportPreference::Combined => {
-            let mut usb_connected = false;
-            let mut wifi_connected = false;
-
-            if let Some(explicit_addr) = address {
-                for single_addr in explicit_addr.split(',') {
-                    let trimmed = single_addr.trim();
-                    if !trimmed.is_empty() {
-                        let is_usb = trimmed.contains("127.0.0.1")
-                            || trimmed.contains("localhost")
-                            || trimmed.to_lowercase().contains("usb")
-                            || trimmed.starts_with("10.125.")
-                            || trimmed.starts_with("10.104.")
-                            || trimmed.starts_with("192.168.42.");
-                        let clean_addr = trimmed.split(['#', '?']).next().unwrap_or(trimmed).trim();
-                        if is_usb {
-                            let is_adb_tunnel = clean_addr.contains("127.0.0.1")
-                                || clean_addr.contains("localhost");
-                            let usb_stream_count = if is_adb_tunnel { 1 } else { 2 };
-                            for s_idx in 1..=usb_stream_count {
-                                if let Ok(t) = TcpTransport::connect(clean_addr).await {
-                                    transports.push((Box::new(t), true));
-                                    let label = if is_adb_tunnel {
-                                        "USB (ADB Tunnel)".to_string()
-                                    } else {
-                                        format!("USB (RNDIS Stream #{})", s_idx)
-                                    };
-                                    transport_names.push(label);
-                                    usb_connected = true;
-                                }
-                            }
-                        } else {
-                            for stream_idx in 1..=stream_count {
-                                if let Ok(t) = TcpTransport::connect(clean_addr).await {
-                                    transports.push((Box::new(t), false));
-                                    transport_names.push(format!(
-                                        "5 GHz Wi-Fi Direct (Stream #{})",
-                                        stream_idx
-                                    ));
-                                    wifi_connected = true;
-                                }
-                            }
-                        }
-                    }
-                }
-            }
+            let (usb_connected, wifi_connected) = if let Some(explicit_addr) = address {
+                connect_explicit_endpoints(
+                    explicit_addr,
+                    stream_count,
+                    None,
+                    true,
+                    EndpointFilter::All,
+                    &mut transports,
+                    &mut transport_names,
+                )
+                .await
+            } else {
+                (false, false)
+            };
 
             // 1. Connect USB channel if not already connected
             if !usb_connected {
@@ -445,27 +649,14 @@ pub async fn resolve_and_connect_transports_with_streams(
                 .unwrap_or(false);
             if !wifi_connected && !is_explicit_single_loopback {
                 let probe_ips = get_hotspot_probe_ips();
-                for hotspot_ip in &probe_ips {
-                    let mut connected_any = false;
-                    for stream_idx in 1..=stream_count {
-                        let res = tokio::time::timeout(
-                            tokio::time::Duration::from_millis(400),
-                            TcpTransport::connect(hotspot_ip),
-                        )
-                        .await;
-                        if let Ok(Ok(transport)) = res {
-                            transports.push((Box::new(transport), false));
-                            transport_names
-                                .push(format!("5 GHz Wi-Fi Direct (Stream #{})", stream_idx));
-                            connected_any = true;
-                        } else if stream_idx == 1 {
-                            break;
-                        }
-                    }
-                    if connected_any {
-                        break;
-                    }
-                }
+                let _ = probe_hotspot_wifi_streams(
+                    &probe_ips,
+                    stream_count,
+                    400,
+                    &mut transports,
+                    &mut transport_names,
+                )
+                .await;
             }
 
             if transports.is_empty() {
@@ -477,51 +668,20 @@ pub async fn resolve_and_connect_transports_with_streams(
             }
         }
         TransportPreference::Automatic => {
-            let mut usb_connected = false;
-            let mut wifi_connected = false;
-
-            if let Some(explicit_addr) = address {
-                for single_addr in explicit_addr.split(',') {
-                    let trimmed = single_addr.trim();
-                    if !trimmed.is_empty() {
-                        let is_usb = trimmed.contains("127.0.0.1")
-                            || trimmed.contains("localhost")
-                            || trimmed.to_lowercase().contains("usb")
-                            || trimmed.starts_with("10.125.")
-                            || trimmed.starts_with("10.104.")
-                            || trimmed.starts_with("192.168.42.");
-                        let clean_addr = trimmed.split(['#', '?']).next().unwrap_or(trimmed).trim();
-                        if is_usb {
-                            if let Ok(Ok(t)) = tokio::time::timeout(
-                                tokio::time::Duration::from_millis(800),
-                                TcpTransport::connect(clean_addr),
-                            )
-                            .await
-                            {
-                                transports.push((Box::new(t), true));
-                                transport_names.push("USB (ADB Tunnel)".to_string());
-                                usb_connected = true;
-                            }
-                        } else {
-                            for stream_idx in 1..=stream_count {
-                                if let Ok(Ok(t)) = tokio::time::timeout(
-                                    tokio::time::Duration::from_millis(800),
-                                    TcpTransport::connect(clean_addr),
-                                )
-                                .await
-                                {
-                                    transports.push((Box::new(t), false));
-                                    transport_names.push(format!(
-                                        "5 GHz Wi-Fi Direct (Stream #{})",
-                                        stream_idx
-                                    ));
-                                    wifi_connected = true;
-                                }
-                            }
-                        }
-                    }
-                }
-            }
+            let (usb_connected, wifi_connected) = if let Some(explicit_addr) = address {
+                connect_explicit_endpoints(
+                    explicit_addr,
+                    stream_count,
+                    Some(800),
+                    false,
+                    EndpointFilter::All,
+                    &mut transports,
+                    &mut transport_names,
+                )
+                .await
+            } else {
+                (false, false)
+            };
 
             // In Automatic / Multipath mode, if Wi-Fi is not yet connected via explicit address,
             // probe Wi-Fi hotspot endpoints to bond Wi-Fi with USB
@@ -536,43 +696,22 @@ pub async fn resolve_and_connect_transports_with_streams(
                 #[cfg(target_os = "android")]
                 {
                     if let Ok(arp_content) = std::fs::read_to_string("/proc/net/arp") {
-                        for line in arp_content.lines().skip(1) {
-                            let parts: Vec<&str> = line.split_whitespace().collect();
-                            if let Some(ip) = parts.first() {
-                                if !ip.is_empty() && ip.contains('.') {
-                                    let addr = format!("{}:9876", ip);
-                                    if !probe_ips.contains(&addr) {
-                                        probe_ips.push(addr);
-                                    }
-                                }
+                        for arp_addr in parse_wifi_arp_ips(&arp_content) {
+                            if !probe_ips.contains(&arp_addr) {
+                                probe_ips.push(arp_addr);
                             }
                         }
                     }
                 }
 
-                for hotspot_ip in &probe_ips {
-                    let mut connected_any = false;
-                    for stream_idx in 1..=stream_count {
-                        let res = tokio::time::timeout(
-                            tokio::time::Duration::from_millis(350),
-                            TcpTransport::connect(hotspot_ip),
-                        )
-                        .await;
-                        if let Ok(Ok(transport)) = res {
-                            transports.push((Box::new(transport), false));
-                            transport_names.push(format!(
-                                "5 GHz Wi-Fi Direct (Stream #{})",
-                                stream_idx
-                            ));
-                            connected_any = true;
-                        } else if stream_idx == 1 {
-                            break;
-                        }
-                    }
-                    if connected_any {
-                        break;
-                    }
-                }
+                let _ = probe_hotspot_wifi_streams(
+                    &probe_ips,
+                    stream_count,
+                    350,
+                    &mut transports,
+                    &mut transport_names,
+                )
+                .await;
             }
 
             // Bond USB alongside Wi-Fi when initiating unaddressed desktop transfers, or fallback when empty
@@ -582,16 +721,9 @@ pub async fn resolve_and_connect_transports_with_streams(
             if should_connect_usb {
                 #[cfg(target_os = "android")]
                 {
-                    if let Ok(t) = tokio::time::timeout(
-                        tokio::time::Duration::from_millis(800),
-                        TcpTransport::connect(addr),
-                    )
-                    .await
-                    {
-                        if let Ok(transport) = t {
-                            transports.push((Box::new(transport), true));
-                            transport_names.push("USB ADB Reverse Tunnel".to_string());
-                        }
+                    if let Some(transport) = connect_tcp_maybe_timed(DEFAULT_LOOPBACK_ADDR, Some(800)).await {
+                        transports.push((Box::new(transport), true));
+                        transport_names.push("USB ADB Reverse Tunnel".to_string());
                     }
                 }
 
@@ -602,7 +734,7 @@ pub async fn resolve_and_connect_transports_with_streams(
                         transports.push((Box::new(t), true));
                         transport_names.push("USB (ADB Tunnel)".to_string());
                     } else if transports.is_empty() {
-                        if let Ok(t) = TcpTransport::connect(addr).await {
+                        if let Ok(t) = TcpTransport::connect(DEFAULT_LOOPBACK_ADDR).await {
                             transports.push((Box::new(t), true));
                             transport_names.push("USB Tunnel".to_string());
                         }
@@ -610,38 +742,11 @@ pub async fn resolve_and_connect_transports_with_streams(
                 }
             }
 
-            if transports.is_empty() {
-                if let Some(explicit_addr) = address {
-                    let fallback_addrs: Vec<&str> = explicit_addr
-                        .split(',')
-                        .map(|s| s.trim())
-                        .filter(|s| !s.is_empty())
-                        .collect();
-                    for fallback_addr in &fallback_addrs {
-                        if let Ok(Ok(t)) = tokio::time::timeout(
-                            tokio::time::Duration::from_millis(800),
-                            TcpTransport::connect(fallback_addr),
-                        )
-                        .await
-                        {
-                            let is_usb = fallback_addr.contains("127.0.0.1")
-                                || fallback_addr.contains("localhost");
-                            transports.push((Box::new(t), is_usb));
-                            transport_names.push("TCP Transport".to_string());
-                            break;
-                        }
-                    }
-                } else {
-                    // Fallback to loopback only if running in test environment or loopback server is active
-                    if let Ok(Ok(t)) = tokio::time::timeout(
-                        tokio::time::Duration::from_millis(400),
-                        TcpTransport::connect(DEFAULT_LOOPBACK_ADDR),
-                    )
-                    .await
-                    {
-                        transports.push((Box::new(t), true));
-                        transport_names.push("Loopback TCP".to_string());
-                    }
+            if transports.is_empty() && address.is_none() {
+                // Fallback to loopback only when no explicit target was provided
+                if let Some(t) = connect_tcp_maybe_timed(DEFAULT_LOOPBACK_ADDR, Some(400)).await {
+                    transports.push((Box::new(t), true));
+                    transport_names.push("Loopback TCP".to_string());
                 }
             }
         }
@@ -964,4 +1069,87 @@ pub async fn resume_transfer(
     });
 
     Ok(TransferHandle { transfer_id: tid })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_parse_wifi_arp_ips_filters_rndis_and_incomplete_neighbors() {
+        let arp = "\
+IP address       HW type     Flags       HW address            Mask     Device
+10.248.133.137   0x1         0x2         aa:bb:cc:dd:ee:01     *        rndis0
+10.128.127.227   0x1         0x0         00:00:00:00:00:00     *        wlan2
+10.128.127.60    0x1         0x2         aa:bb:cc:dd:ee:02     *        wlan2
+192.168.1.50     0x1         0x2         aa:bb:cc:dd:ee:03     *        wlan0
+";
+        assert_eq!(
+            parse_wifi_arp_ips(arp),
+            vec![
+                "10.128.127.60:9876".to_string(),
+                "192.168.1.50:9876".to_string(),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn test_connect_explicit_endpoints_strips_usb_tag_and_filters_transports() {
+        let usb_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let usb_addr = usb_listener.local_addr().unwrap();
+        let wifi_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let wifi_port = wifi_listener.local_addr().unwrap().port();
+
+        let accept_usb = tokio::spawn(async move {
+            let mut accepted = Vec::new();
+            for _ in 0..2 {
+                if let Ok(Ok(conn)) = tokio::time::timeout(
+                    std::time::Duration::from_secs(2),
+                    usb_listener.accept(),
+                )
+                .await
+                {
+                    accepted.push(conn);
+                }
+            }
+            accepted
+        });
+
+        let usb_only_spec = format!("{}#usb,127.0.0.1:{}" , usb_addr, wifi_port);
+        let mut usb_transports = Vec::new();
+        let mut usb_names = Vec::new();
+        let (usb_ok, wifi_ok) = connect_explicit_endpoints(
+            &usb_only_spec,
+            2,
+            Some(500),
+            false,
+            EndpointFilter::UsbOnly,
+            &mut usb_transports,
+            &mut usb_names,
+        )
+        .await;
+        assert!(usb_ok);
+        assert!(!wifi_ok);
+        assert_eq!(usb_transports.len(), 2);
+        assert!(usb_transports.iter().all(|(_, is_usb)| *is_usb));
+
+        // WifiOnly must skip any #usb-tagged or loopback USB endpoint cleanly.
+        let mut wifi_transports = Vec::new();
+        let mut wifi_names = Vec::new();
+        let (w_usb, w_wifi) = connect_explicit_endpoints(
+            &usb_only_spec,
+            2,
+            Some(500),
+            false,
+            EndpointFilter::WifiOnly,
+            &mut wifi_transports,
+            &mut wifi_names,
+        )
+        .await;
+        assert!(!w_usb);
+        assert!(!w_wifi);
+        assert!(wifi_transports.is_empty());
+
+        let _ = accept_usb.await;
+    }
 }

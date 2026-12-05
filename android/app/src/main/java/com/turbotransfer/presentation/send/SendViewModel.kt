@@ -17,9 +17,18 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.*
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
 import uniffi.turbotransfer_core.FfiTransportPreference
 import uniffi.turbotransfer_core.getSavedCalibration
+
+internal fun resolveEffectiveTarget(sendState: SendUiState): String {
+    val discovered = sendState.discoveredReceiver?.address.orEmpty()
+    return when {
+        sendState.isCustomAddressManual && sendState.customAddress.isNotBlank() ->
+                sendState.customAddress
+        discovered.isNotBlank() -> discovered
+        else -> sendState.customAddress.ifBlank { "127.0.0.1:9876" }
+    }
+}
 
 @HiltViewModel
 class SendViewModel
@@ -34,41 +43,20 @@ constructor(
     val uiState: StateFlow<SendUiState> = _uiState.asStateFlow()
 
     private var batchTransferJob: Job? = null
+    private var calibrationJob: Job? = null
     private var lastCalibrationAddress: String? = null
 
     init {
         // Observe receiver discovery
         viewModelScope.launch {
             discoveryRepository.observeReceiverDiscovery().collect { receiver ->
+                calibrationJob?.cancel()
                 if (receiver != null) {
                     transferRepository.setActivePeerName(receiver.displayName)
                 }
-                val cal = if (receiver != null) {
-                    val primaryKey = receiver.address.split(",").firstOrNull()?.substringBefore("#")?.trim().orEmpty()
-                    if (primaryKey == lastCalibrationAddress && _uiState.value.savedCalibration != null) {
-                        _uiState.value.savedCalibration
-                    } else {
-                        lastCalibrationAddress = primaryKey
-                        withContext(Dispatchers.IO) {
-                            try {
-                                getSavedCalibration(primaryKey)
-                                    ?: getSavedCalibration(receiver.address)
-                                    ?: getSavedCalibration("")
-                            } catch (_: Throwable) {
-                                null
-                            }
-                        }
-                    }
-                } else {
-                    null
-                }
                 _uiState.update { current ->
                     val updatedAddress =
-                            if (receiver != null &&
-                                            (current.customAddress == "127.0.0.1:9876" ||
-                                                    current.customAddress.isEmpty() ||
-                                                    current.customAddress.contains("127.0.0.1"))
-                            ) {
+                            if (receiver != null && !current.isCustomAddressManual) {
                                 receiver.address
                             } else {
                                 current.customAddress
@@ -76,8 +64,30 @@ constructor(
                     current.copy(
                             discoveredReceiver = receiver,
                             customAddress = updatedAddress,
-                            savedCalibration = cal
+                            savedCalibration = if (receiver == null) null else current.savedCalibration
                     )
+                }
+                if (receiver != null) {
+                    val primaryKey = receiver.address.split(",").firstOrNull()?.substringBefore("#")?.trim().orEmpty()
+                    if (primaryKey != lastCalibrationAddress || _uiState.value.savedCalibration == null) {
+                        lastCalibrationAddress = primaryKey
+                        calibrationJob = viewModelScope.launch(Dispatchers.IO) {
+                            val cal = try {
+                                getSavedCalibration(primaryKey)
+                                    ?: getSavedCalibration(receiver.address)
+                                    ?: getSavedCalibration("")
+                            } catch (_: Throwable) {
+                                null
+                            }
+                            _uiState.update { current ->
+                                if (current.discoveredReceiver?.address == receiver.address) {
+                                    current.copy(savedCalibration = cal)
+                                } else {
+                                    current
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -169,7 +179,7 @@ constructor(
     }
 
     fun setCustomAddress(address: String) {
-        _uiState.update { it.copy(customAddress = address) }
+        _uiState.update { it.copy(customAddress = address, isCustomAddressManual = true) }
     }
 
     fun toggleCustomAddressField() {

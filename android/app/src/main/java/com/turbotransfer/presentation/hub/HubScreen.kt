@@ -32,6 +32,7 @@ import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.withStyle
+import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.hilt.navigation.compose.hiltViewModel
@@ -39,16 +40,20 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.turbotransfer.UriUtils
 import com.turbotransfer.domain.model.BottleneckFormatter
 import com.turbotransfer.domain.model.DiscoveredReceiverInfo
+import com.turbotransfer.domain.model.FileCategory
 import com.turbotransfer.domain.model.HistoryItem
 import com.turbotransfer.domain.model.SelectedFileInfo
 import com.turbotransfer.domain.model.TransferProgressInfo
+import com.turbotransfer.domain.model.TransferSession
 import com.turbotransfer.domain.model.TransferStatus
 import com.turbotransfer.presentation.components.*
 import com.turbotransfer.presentation.receive.ReceiveUiState
 import com.turbotransfer.presentation.receive.ReceiveViewModel
 import com.turbotransfer.presentation.send.SendUiState
 import com.turbotransfer.presentation.send.SendViewModel
+import com.turbotransfer.presentation.send.resolveEffectiveTarget
 import com.turbotransfer.presentation.theme.TurboShapes
+import com.turbotransfer.presentation.theme.TurboTransferTheme
 import com.turbotransfer.presentation.transfer.TransferUiState
 import com.turbotransfer.presentation.transfer.TransferViewModel
 import uniffi.turbotransfer_core.FfiTransportPreference
@@ -340,17 +345,6 @@ fun HubScreen(
             onNavigateToTune = onNavigateToTune,
             onDelete = null
         )
-    }
-}
-
-private fun resolveEffectiveTarget(sendState: SendUiState): String {
-    val discovered = sendState.discoveredReceiver?.address.orEmpty()
-    return if (sendState.customAddress.isNotBlank() && sendState.customAddress != "127.0.0.1:9876") {
-        sendState.customAddress
-    } else if (discovered.isNotBlank()) {
-        discovered
-    } else {
-        sendState.customAddress.ifBlank { "127.0.0.1:9876" }
     }
 }
 
@@ -1465,6 +1459,158 @@ private fun VerdictCanvas(
                     Text("Done", fontWeight = FontWeight.SemiBold)
                 }
             }
+        }
+    }
+}
+
+@Preview(name = "Hub Idle", showBackground = true, widthDp = 390, heightDp = 760)
+@Composable
+private fun HubIdlePreview() {
+    TurboTransferTheme(darkTheme = false) {
+        Surface(modifier = Modifier.fillMaxSize().padding(16.dp)) {
+            IdleSendCanvas(
+                sendState = SendUiState(),
+                receiveState = ReceiveUiState(),
+                onSelectFiles = {},
+                onSelectFolder = {},
+                onReadyToReceive = {},
+                onReturnToListening = {},
+                onShowQr = {}
+            )
+        }
+    }
+}
+
+@Preview(name = "Hub Queued", showBackground = true, widthDp = 390, heightDp = 760)
+@Composable
+private fun HubQueuedPreview() {
+    TurboTransferTheme(darkTheme = false) {
+        Surface(modifier = Modifier.fillMaxSize().padding(16.dp)) {
+            QueuedSendCanvas(
+                sendState = SendUiState(
+                    transferQueue = listOf(
+                        SelectedFileInfo(
+                            path = "/sdcard/Download/demo_video.mp4",
+                            displayName = "demo_video.mp4",
+                            sizeBytes = 420_000_000L,
+                            formattedSize = "400.5 MB",
+                            category = FileCategory.VIDEO
+                        ),
+                        SelectedFileInfo(
+                            path = "/sdcard/Download/archive.zip",
+                            displayName = "archive.zip",
+                            sizeBytes = 128_000_000L,
+                            formattedSize = "122.1 MB",
+                            category = FileCategory.ARCHIVE
+                        )
+                    )
+                ),
+                receiveState = ReceiveUiState(),
+                onAddFiles = {},
+                onAddFolder = {},
+                onClear = {},
+                onRemoveFile = {},
+                onSend = {},
+                onReadyToReceive = {},
+                onReturnToListening = {},
+                onShowQr = {}
+            )
+        }
+    }
+}
+
+@Preview(name = "Hub Receive Listening", showBackground = true, widthDp = 390, heightDp = 760)
+@Composable
+private fun HubReceiveListeningPreview() {
+    TurboTransferTheme(darkTheme = false) {
+        Surface(modifier = Modifier.fillMaxSize().padding(16.dp)) {
+            ReceiveListeningCanvas(
+                receiveState = ReceiveUiState(
+                    isListening = true,
+                    destDir = "/storage/emulated/0/Download/TurboTransfer",
+                    usbAvailable = true,
+                    detectedIps = listOf("192.168.1.42")
+                ),
+                onChangeFolder = {},
+                onShowQr = {},
+                onStop = {},
+                onSendInstead = {}
+            )
+        }
+    }
+}
+
+@Preview(name = "Hub Active Transfer", showBackground = true, widthDp = 390, heightDp = 760)
+@Composable
+private fun HubActiveTransferPreview() {
+    TurboTransferTheme(darkTheme = false) {
+        Surface(modifier = Modifier.fillMaxSize().padding(16.dp)) {
+            ActiveTransferCanvas(
+                progress = TransferProgressInfo(
+                    transferId = "preview-1",
+                    fileName = "demo_video.mp4",
+                    bytesTransferred = 240_000_000L,
+                    fileSize = 420_000_000L,
+                    percent = 57.1,
+                    aggregateSpeedMBps = 186.4,
+                    usbSpeedMBps = 112.2,
+                    wifiSpeedMBps = 74.2,
+                    etaSeconds = 1L,
+                    usbBytesTransferred = 144_000_000L,
+                    wifiBytesTransferred = 96_000_000L,
+                    status = TransferStatus.IN_PROGRESS
+                ),
+                transferState = TransferUiState(
+                    activeSession = TransferSession(
+                        transferId = "preview-1",
+                        fileName = "demo_video.mp4",
+                        fileSize = 420_000_000L,
+                        formattedSize = "400.5 MB",
+                        filePath = "/sdcard/Download/demo_video.mp4",
+                        isOutgoing = true
+                    ),
+                    peerName = "Linux Laptop"
+                ),
+                isReceiveYieldedOrArmed = false,
+                isUsbPeerConnected = true,
+                onPause = {},
+                onResume = {},
+                onCancel = {}
+            )
+        }
+    }
+}
+
+@Preview(name = "Hub Verdict", showBackground = true, widthDp = 390, heightDp = 760)
+@Composable
+private fun HubVerdictPreview() {
+    TurboTransferTheme(darkTheme = false) {
+        Surface(modifier = Modifier.fillMaxSize().padding(16.dp)) {
+            VerdictCanvas(
+                item = HistoryItem(
+                    id = "hist-1",
+                    fileName = "demo_video.mp4",
+                    fileSize = 420_000_000L,
+                    formattedSize = "400.5 MB",
+                    filePath = "/sdcard/Download/demo_video.mp4",
+                    isOutgoing = false,
+                    timestamp = 1_700_000_000_000L,
+                    formattedDate = "Just now",
+                    durationMs = 2300L,
+                    avgSpeedMBps = 182.6,
+                    peakSpeedMBps = 204.0,
+                    usbSpeedMBps = 110.4,
+                    wifiSpeedMBps = 72.2,
+                    peerName = "Linux Laptop",
+                    status = "Completed"
+                ),
+                report = null,
+                peerName = "Linux Laptop",
+                onDismiss = {},
+                onOpen = {},
+                onShare = {},
+                onViewBreakdown = {}
+            )
         }
     }
 }

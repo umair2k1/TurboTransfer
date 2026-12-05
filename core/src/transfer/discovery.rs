@@ -46,7 +46,7 @@ pub fn get_local_device_name() -> String {
 
 /// Performs a lightweight `Hello` handshake against a peer endpoint to retrieve its advertised name.
 pub async fn probe_peer_hello(address: &str, timeout_ms: u64) -> Option<String> {
-    let clean_addr = address.split('#').next().unwrap_or(address).trim();
+    let clean_addr = address.split(['#', '?']).next().unwrap_or(address).trim();
     if clean_addr.is_empty() {
         return None;
     }

@@ -28,8 +28,8 @@ class SendViewModelTest {
     private val testDispatcher = StandardTestDispatcher()
 
     private class FakeDiscoveryRepository : DiscoveryRepository() {
-        private val _flow = MutableStateFlow<DiscoveredReceiverInfo?>(null)
-        override fun observeReceiverDiscovery(): Flow<DiscoveredReceiverInfo?> = _flow.asStateFlow()
+        val discoveredFlow = MutableStateFlow<DiscoveredReceiverInfo?>(null)
+        override fun observeReceiverDiscovery(): Flow<DiscoveredReceiverInfo?> = discoveredFlow.asStateFlow()
         override suspend fun getNetworkInterfacesAndUsb(): Pair<Boolean, List<String>> = Pair(false, emptyList())
     }
 
@@ -340,5 +340,63 @@ class SendViewModelTest {
         advanceUntilIdle()
 
         assertFalse(viewModel.uiState.value.isQueueRunning)
+    }
+
+    @Test
+    fun testAutoDiscoveredAddressUpgradesFromUsbTetherOnlyToDualAndRespectsManualOverride() = runTest(testDispatcher) {
+        fakeDiscoveryRepo.discoveredFlow.value = DiscoveredReceiverInfo(
+            address = "10.248.133.137:9876#usb",
+            displayName = "neo-pc",
+            transport = "USB Tether",
+            isReady = true,
+            isUsbAvailable = true,
+            isWifiAvailable = false
+        )
+        advanceUntilIdle()
+        assertEquals("10.248.133.137:9876#usb", viewModel.uiState.value.customAddress)
+        assertEquals("10.248.133.137:9876#usb", resolveEffectiveTarget(viewModel.uiState.value))
+
+        // When Wi-Fi is subsequently discovered without manual edits, customAddress updates to dual.
+        fakeDiscoveryRepo.discoveredFlow.value = DiscoveredReceiverInfo(
+            address = "10.248.133.137:9876#usb,10.128.127.60:9876",
+            displayName = "neo-pc",
+            transport = "USB + Wi-Fi",
+            isReady = true,
+            isUsbAvailable = true,
+            isWifiAvailable = true
+        )
+        advanceUntilIdle()
+        assertEquals("10.248.133.137:9876#usb,10.128.127.60:9876", viewModel.uiState.value.customAddress)
+        assertEquals("10.248.133.137:9876#usb,10.128.127.60:9876", resolveEffectiveTarget(viewModel.uiState.value))
+
+        // Manual edit (even containing 127.0.0.1 or blank mid-typing) must not be overwritten.
+        viewModel.setCustomAddress("127.0.0.1:9999")
+        fakeDiscoveryRepo.discoveredFlow.value = DiscoveredReceiverInfo(
+            address = "127.0.0.1:9876,10.128.127.60:9876",
+            displayName = "neo-pc",
+            transport = "USB + Wi-Fi",
+            isReady = true,
+            isUsbAvailable = true,
+            isWifiAvailable = true
+        )
+        advanceUntilIdle()
+        assertEquals("127.0.0.1:9999", viewModel.uiState.value.customAddress)
+        assertEquals("127.0.0.1:9999", resolveEffectiveTarget(viewModel.uiState.value))
+
+        viewModel.setCustomAddress("127.0.0.1:9876")
+        assertEquals("127.0.0.1:9876", resolveEffectiveTarget(viewModel.uiState.value))
+
+        viewModel.setCustomAddress("")
+        fakeDiscoveryRepo.discoveredFlow.value = DiscoveredReceiverInfo(
+            address = "10.248.133.137:9876#usb,10.128.127.60:9876",
+            displayName = "neo-pc",
+            transport = "USB + Wi-Fi",
+            isReady = true,
+            isUsbAvailable = true,
+            isWifiAvailable = true
+        )
+        advanceUntilIdle()
+        assertEquals("", viewModel.uiState.value.customAddress)
+        assertEquals("10.248.133.137:9876#usb,10.128.127.60:9876", resolveEffectiveTarget(viewModel.uiState.value))
     }
 }

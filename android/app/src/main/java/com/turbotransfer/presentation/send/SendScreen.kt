@@ -314,13 +314,7 @@ fun SendScreen(viewModel: SendViewModel = hiltViewModel(), onNavigateToTransfer:
 
         // 4. Discovered Receiver & Send Action
         val discoveredReceiver = uiState.discoveredReceiver
-        val effectiveAddress =
-                if (uiState.showCustomAddressField && uiState.customAddress.isNotBlank()) {
-                    uiState.customAddress
-                } else {
-                    discoveredReceiver?.address
-                            ?: uiState.customAddress.ifBlank { "127.0.0.1:9876" }
-                }
+        val effectiveAddress = resolveEffectiveTarget(uiState)
 
         item {
             if (discoveredReceiver != null) {

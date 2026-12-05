@@ -1,0 +1,39 @@
+{
+  "command-guard": {
+    "PreToolUse": [
+      {
+        "matcher": "run_command",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "./hooks/guard-commands.sh",
+            "timeout": 8
+          }
+        ]
+      }
+    ]
+  },
+  "track-code-edits": {
+    "PostToolUse": [
+      {
+        "matcher": "write_file|edit_file|write_to_file|replace_file_content|multi_replace_file_content|create_file|patch_file",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "./hooks/mark-dirty.sh",
+            "timeout": 5
+          }
+        ]
+      }
+    ]
+  },
+  "verify-before-stop": {
+    "Stop": [
+      {
+        "type": "command",
+        "command": "./hooks/verify-on-stop.sh",
+        "timeout": 10
+      }
+    ]
+  }
+}

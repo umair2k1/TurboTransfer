@@ -1,3 +1,5 @@
+import org.apache.tools.ant.taskdefs.condition.Os
+
 plugins {
     alias(libs.plugins.android.application)
     alias(libs.plugins.kotlin.android)
@@ -10,8 +12,8 @@ android {
     namespace = "com.turbotransfer"
     compileSdk = 34
 
-    val appVersionName = project.findProperty("versionName") as? String ?: "0.2.8"
-    val appVersionCode = (project.findProperty("versionCode") as? String)?.toIntOrNull() ?: 16
+    val appVersionName = project.findProperty("versionName") as? String ?: "0.2.9"
+    val appVersionCode = (project.findProperty("versionCode") as? String)?.toIntOrNull() ?: 17
 
     defaultConfig {
         applicationId = "com.turbotransfer"
@@ -72,12 +74,16 @@ tasks.register<Exec>("buildRustPhone") {
     group = "build"
     description = "Compiles native Rust core on connected Snapdragon 8 Elite via ADB"
     workingDir = rootDir.parentFile
-    commandLine(
-            "powershell.exe",
-            "-ExecutionPolicy",
-            "Bypass",
-            "-File",
-            "tools/phone-builder.ps1",
-            "build-core"
-    )
+    if (Os.isFamily(Os.FAMILY_WINDOWS)) {
+        commandLine(
+                "powershell.exe",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-File",
+                "tools/phone-builder.ps1",
+                "build-core"
+        )
+    } else {
+        commandLine("bash", "tools/phone-builder.sh", "build-core")
+    }
 }

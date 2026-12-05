@@ -27,17 +27,154 @@ class NetworkProbeDataSource @Inject constructor(
     @ApplicationContext private val context: Context,
     private val dispatcherProvider: DispatcherProvider
 ) {
-    private companion object {
-        const val MAX_PROBE_CONCURRENCY = 16
-        const val PRIORITY_PROBE_TIMEOUT_MS = 120
-        const val FALLBACK_PROBE_TIMEOUT_MS = 100
-        const val FULL_SWEEP_COOLDOWN_MS = 10_000L
+    internal companion object {
+        const val MAX_PROBE_CONCURRENCY = 24
+        const val PRIORITY_PROBE_TIMEOUT_MS = 220
+        const val FALLBACK_PROBE_TIMEOUT_MS = 250
+        private const val FULL_SWEEP_COOLDOWN_MS = 10_000L
+
+        internal data class WifiProbePlan(
+            val priorityIps: List<String>,
+            val fallbackIps: List<String>
+        )
+
+        private fun isWifiInterfaceName(name: String): Boolean {
+            val lower = name.lowercase()
+            return lower.startsWith("wlan") ||
+                lower.startsWith("p2p") ||
+                lower.startsWith("ap") ||
+                lower.startsWith("softap") ||
+                lower.startsWith("swlan") ||
+                lower.startsWith("wigig") ||
+                lower.contains("wifi")
+        }
+
+        private fun isUsbTetherInterfaceName(name: String): Boolean {
+            val lower = name.lowercase()
+            return lower.startsWith("rndis") || lower.startsWith("usb") || lower.startsWith("ncm")
+        }
+
+        private fun ipv4Prefix24(ip: String?): String? {
+            if (ip.isNullOrBlank() || ip == "0.0.0.0") return null
+            val parts = ip.split(".")
+            if (parts.size != 4) return null
+            return "${parts[0]}.${parts[1]}.${parts[2]}"
+        }
+
+        internal fun orderWifiInterfacesHotspotFirst(
+            interfaceIps: List<Pair<String, String>>,
+            staGatewayIp: String?,
+            staServerIp: String?
+        ): List<String> {
+            val staPrefixes = setOfNotNull(ipv4Prefix24(staGatewayIp), ipv4Prefix24(staServerIp))
+            return interfaceIps
+                .withIndex()
+                .sortedWith(
+                    compareBy<IndexedValue<Pair<String, String>>> { (_, pair) ->
+                        val lowerName = pair.first.lowercase()
+                        val prefix = ipv4Prefix24(pair.second)
+                        when {
+                            lowerName.startsWith("ap") ||
+                                lowerName.startsWith("softap") ||
+                                lowerName.startsWith("swlan") ||
+                                lowerName.startsWith("p2p") -> 0
+                            staPrefixes.isNotEmpty() && prefix != null && prefix !in staPrefixes -> 1
+                            staPrefixes.isEmpty() && lowerName != "wlan0" -> 2
+                            else -> 3
+                        }
+                    }.thenBy { it.index }
+                )
+                .map { it.value.second }
+                .distinct()
+        }
+
+        private fun appendSubnetCandidates(
+            localIps: List<String>,
+            commonHostOctets: List<Int>,
+            priorityIps: MutableSet<String>,
+            fallbackIps: MutableSet<String>
+        ) {
+            val parsed = localIps.mapNotNull { ip ->
+                val parts = ip.split(".")
+                if (parts.size == 4) {
+                    "${parts[0]}.${parts[1]}.${parts[2]}" to (parts[3].toIntOrNull() ?: 1)
+                } else {
+                    null
+                }
+            }
+
+            // Pass 1: priority IPs for all subnets (in subnet preference order) before any fallback sweep.
+            for ((prefix, localHost) in parsed) {
+                for (h in listOf(1, 2, 254) + commonHostOctets) {
+                    if (h != localHost) priorityIps.add("$prefix.$h")
+                }
+                for (offset in 1..20) {
+                    val h1 = localHost + offset
+                    val h2 = localHost - offset
+                    if (h1 in 1..254 && h1 != localHost) priorityIps.add("$prefix.$h1")
+                    if (h2 in 1..254 && h2 != localHost) priorityIps.add("$prefix.$h2")
+                }
+            }
+
+            // Pass 2: remaining hosts per subnet so hotspot subnets finish sweeping before STA subnets.
+            for ((prefix, localHost) in parsed) {
+                for (host in 1..254) {
+                    if (host != localHost) {
+                        val candidate = "$prefix.$host"
+                        if (candidate !in priorityIps) {
+                            fallbackIps.add(candidate)
+                        }
+                    }
+                }
+            }
+        }
+
+        internal fun buildWifiProbePlan(
+            interfaceIps: List<Pair<String, String>>,
+            staGatewayIp: String?,
+            staServerIp: String?,
+            arpIps: List<String> = emptyList()
+        ): WifiProbePlan {
+            val priorityIps = linkedSetOf<String>()
+            val fallbackIps = linkedSetOf<String>()
+
+            val orderedWifiIps = orderWifiInterfacesHotspotFirst(interfaceIps, staGatewayIp, staServerIp)
+            val localWifiSet = orderedWifiIps.toSet()
+            appendSubnetCandidates(
+                localIps = orderedWifiIps,
+                commonHostOctets = listOf(50, 51, 52, 53, 54, 55, 100, 101, 102, 103, 104, 105, 150, 200, 225, 238, 19, 20, 21, 22),
+                priorityIps = priorityIps,
+                fallbackIps = fallbackIps
+            )
+
+            staGatewayIp?.takeIf { it.isNotBlank() && it != "0.0.0.0" && it !in localWifiSet }?.let { priorityIps.add(it) }
+            staServerIp?.takeIf { it.isNotBlank() && it != "0.0.0.0" && it !in localWifiSet }?.let { priorityIps.add(it) }
+            priorityIps.addAll(arpIps.filter { it !in localWifiSet })
+            priorityIps.addAll(
+                listOf(
+                    "10.18.163.1",
+                    "10.18.163.2",
+                    "192.168.43.1",
+                    "192.168.43.2",
+                    "192.168.137.1"
+                ).filter { it !in localWifiSet }
+            )
+            fallbackIps.removeAll(priorityIps)
+            fallbackIps.removeAll(localWifiSet)
+
+            return WifiProbePlan(
+                priorityIps = priorityIps.toList(),
+                fallbackIps = fallbackIps.toList()
+            )
+        }
     }
 
     @Volatile private var lastWifiReceiverIp: String? = null
     @Volatile private var lastUsbTetherIp: String? = null
     @Volatile private var lastWifiSweepMs: Long = 0L
+    @Volatile private var lastWifiInterfacesKey: String = ""
     @Volatile private var lastUsbSweepMs: Long = 0L
+    @Volatile private var lastUsbInterfacesKey: String = ""
 
     private fun probeSingleIp(targetIp: String, port: Int, timeoutMs: Int): Boolean {
         return try {
@@ -73,75 +210,43 @@ class NetworkProbeDataSource @Inject constructor(
             lastWifiReceiverIp = null
         }
 
-        val priorityIps = linkedSetOf(
-            "10.18.163.1",
-            "10.18.163.2",
-            "192.168.43.1",
-            "192.168.43.2",
-            "192.168.137.1"
-        )
-        val fallbackIps = linkedSetOf<String>()
-
-        // 1. Check Wi-Fi DHCP gateway / server
+        // 1. Read STA DHCP gateway/server so hotspot interfaces can be prioritized ahead of STA wlan0.
+        var staGatewayIp: String? = null
+        var staServerIp: String? = null
         try {
             val wifiManager = context.applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
             val dhcp = wifiManager?.dhcpInfo
             if (dhcp != null) {
                 if (dhcp.gateway != 0) {
-                    val gw = intToIp(dhcp.gateway)
-                    if (gw.isNotBlank()) priorityIps.add(gw)
+                    staGatewayIp = intToIp(dhcp.gateway).takeIf { it.isNotBlank() }
                 }
                 if (dhcp.serverAddress != 0) {
-                    val srv = intToIp(dhcp.serverAddress)
-                    if (srv.isNotBlank()) priorityIps.add(srv)
+                    staServerIp = intToIp(dhcp.serverAddress).takeIf { it.isNotBlank() }
                 }
             }
         } catch (_: Exception) {}
 
-        // 2. Add subnet candidates from local active Wi-Fi interfaces (wlan*, p2p*, ap*, softap*, etc.)
-        val wifiIps = getLocalWifiIpAddresses()
-        for (localIp in wifiIps) {
-            val parts = localIp.split(".")
-            if (parts.size == 4) {
-                val prefix = "${parts[0]}.${parts[1]}.${parts[2]}"
-                val localHost = parts[3].toIntOrNull() ?: 1
-
-                priorityIps.add("$prefix.1")
-                priorityIps.add("$prefix.2")
-                priorityIps.add("$prefix.254")
-
-                for (h in listOf(50, 51, 52, 53, 54, 55, 100, 101, 102, 103, 104, 105, 150, 200, 225, 238, 19, 20, 21, 22)) {
-                    if (h != localHost) priorityIps.add("$prefix.$h")
-                }
-
-                for (offset in 1..20) {
-                    val h1 = localHost + offset
-                    val h2 = localHost - offset
-                    if (h1 in 1..254 && h1 != localHost) priorityIps.add("$prefix.$h1")
-                    if (h2 in 1..254 && h2 != localHost) priorityIps.add("$prefix.$h2")
-                }
-
-                for (host in 1..254) {
-                    if (host != localHost) {
-                        val candidate = "$prefix.$host"
-                        if (candidate !in priorityIps) {
-                            fallbackIps.add(candidate)
-                        }
-                    }
-                }
-            }
+        // 2. Gather active Wi-Fi interface pairs; reset sweep cooldown if interfaces/IPs changed.
+        val wifiInterfaceIps = getLocalWifiInterfaceIpAddresses()
+        val interfacesKey = wifiInterfaceIps.map { "${it.first}:${it.second}" }.sorted().joinToString(",")
+        if (interfacesKey != lastWifiInterfacesKey) {
+            lastWifiInterfacesKey = interfacesKey
+            lastWifiSweepMs = 0L
         }
 
-        // 3. Scan ARP table entries if accessible (legacy Android / fallback)
-        priorityIps.addAll(
-            readArpIps { dev ->
-                dev.startsWith("wlan") || dev.startsWith("p2p") || dev.startsWith("ap") || dev.startsWith("swlan")
-            }
+        // 3. Scan ARP table entries if accessible (legacy Android / fallback).
+        val arpIps = readArpIps(::isWifiInterfaceName)
+
+        val plan = buildWifiProbePlan(
+            interfaceIps = wifiInterfaceIps,
+            staGatewayIp = staGatewayIp,
+            staServerIp = staServerIp,
+            arpIps = arpIps
         )
 
         val found = probeTiered(
-            priorityIps = priorityIps,
-            fallbackIps = fallbackIps,
+            priorityIps = plan.priorityIps,
+            fallbackIps = plan.fallbackIps,
             lastSweepMs = lastWifiSweepMs,
             onFullSweepStarted = { lastWifiSweepMs = it },
             port = port
@@ -165,43 +270,22 @@ class NetworkProbeDataSource @Inject constructor(
 
         // 1. Add subnet candidates from USB tether / RNDIS interfaces (rndis*, usb*, ncm*)
         val tetherIps = getLocalUsbTetherIpAddresses()
-        for (localIp in tetherIps) {
-            val parts = localIp.split(".")
-            if (parts.size == 4) {
-                val prefix = "${parts[0]}.${parts[1]}.${parts[2]}"
-                val localHost = parts[3].toIntOrNull() ?: 1
-
-                priorityIps.add("$prefix.1")
-                priorityIps.add("$prefix.2")
-                priorityIps.add("$prefix.30")
-                priorityIps.add("$prefix.65")
-                priorityIps.add("$prefix.100")
-                priorityIps.add("$prefix.254")
-
-                for (offset in 1..20) {
-                    val h1 = localHost + offset
-                    val h2 = localHost - offset
-                    if (h1 in 1..254 && h1 != localHost) priorityIps.add("$prefix.$h1")
-                    if (h2 in 1..254 && h2 != localHost) priorityIps.add("$prefix.$h2")
-                }
-
-                for (host in 1..254) {
-                    if (host != localHost) {
-                        val candidate = "$prefix.$host"
-                        if (candidate !in priorityIps) {
-                            fallbackIps.add(candidate)
-                        }
-                    }
-                }
-            }
+        val usbKey = tetherIps.sorted().joinToString(",")
+        if (usbKey != lastUsbInterfacesKey) {
+            lastUsbInterfacesKey = usbKey
+            lastUsbSweepMs = 0L
         }
+        appendSubnetCandidates(
+            localIps = tetherIps,
+            commonHostOctets = listOf(30, 65, 100),
+            priorityIps = priorityIps,
+            fallbackIps = fallbackIps
+        )
 
         // 2. Scan ARP table entries for resolved neighbors on rndis/usb devices
-        priorityIps.addAll(
-            readArpIps { dev ->
-                dev.startsWith("rndis") || dev.startsWith("usb") || dev.startsWith("ncm")
-            }
-        )
+        priorityIps.addAll(readArpIps(::isUsbTetherInterfaceName))
+        fallbackIps.removeAll(priorityIps)
+        fallbackIps.removeAll(tetherIps.toSet())
 
         val found = probeTiered(
             priorityIps = priorityIps,
@@ -224,8 +308,14 @@ class NetworkProbeDataSource @Inject constructor(
                 val tokens = line.trim().split(Regex("\\s+"))
                 if (tokens.size >= 6) {
                     val ip = tokens[0]
+                    val flags = tokens[2]
+                    val mac = tokens[3]
                     val dev = tokens[5].lowercase()
-                    if (ip.matches(Regex("\\d+\\.\\d+\\.\\d+\\.\\d+")) && deviceFilter(dev)) {
+                    if (ip.matches(Regex("\\d+\\.\\d+\\.\\d+\\.\\d+")) &&
+                        flags != "0x0" &&
+                        mac != "00:00:00:00:00:00" &&
+                        deviceFilter(dev)
+                    ) {
                         result.add(ip)
                     }
                 }
@@ -301,33 +391,35 @@ class NetworkProbeDataSource @Inject constructor(
         return "${i and 0xFF}.${i shr 8 and 0xFF}.${i shr 16 and 0xFF}.${i shr 24 and 0xFF}"
     }
 
+    suspend fun getLocalWifiInterfaceIpAddresses(): List<Pair<String, String>> = withContext(dispatcherProvider.io) {
+        getFilteredInterfaceIpAddresses(::isWifiInterfaceName)
+    }
+
     suspend fun getLocalWifiIpAddresses(): List<String> = withContext(dispatcherProvider.io) {
-        getFilteredIpAddresses { name ->
-            val lower = name.lowercase()
-            lower.startsWith("wlan") || lower.startsWith("p2p") || lower.startsWith("ap") || lower.startsWith("softap") || lower.startsWith("swlan") || lower.startsWith("wigig") || lower.contains("wifi")
-        }
+        getLocalWifiInterfaceIpAddresses().map { it.second }.distinct()
     }
 
     suspend fun getLocalUsbTetherIpAddresses(): List<String> = withContext(dispatcherProvider.io) {
-        getFilteredIpAddresses { name ->
-            val lower = name.lowercase()
-            lower.startsWith("rndis") || lower.startsWith("usb") || lower.startsWith("ncm")
-        }
+        getFilteredInterfaceIpAddresses(::isUsbTetherInterfaceName).map { it.second }.distinct()
     }
 
     suspend fun getLocalIpAddresses(): List<String> = withContext(dispatcherProvider.io) {
-        getFilteredIpAddresses { true }
+        getFilteredInterfaceIpAddresses { true }.map { it.second }.distinct()
     }
 
-    private suspend fun getFilteredIpAddresses(filter: (String) -> Boolean): List<String> = withContext(dispatcherProvider.io) {
+    private suspend fun getFilteredInterfaceIpAddresses(filter: (String) -> Boolean): List<Pair<String, String>> = withContext(dispatcherProvider.io) {
         try {
             NetworkInterface.getNetworkInterfaces()?.asSequence().orEmpty()
                 .filter { !it.isLoopback && it.isUp && filter(it.name) }
-                .flatMap { it.inetAddresses.asSequence() }
-                .filterIsInstance<Inet4Address>()
-                .mapNotNull { it.hostAddress }
-                .filter { it.isNotBlank() && !it.startsWith("127.") }
-                .distinct()
+                .flatMap { iface ->
+                    val name = iface.name
+                    iface.inetAddresses.asSequence()
+                        .filterIsInstance<Inet4Address>()
+                        .mapNotNull { it.hostAddress }
+                        .filter { it.isNotBlank() && !it.startsWith("127.") }
+                        .map { name to it }
+                }
+                .distinctBy { it.second }
                 .toList()
         } catch (_: Exception) {
             emptyList()

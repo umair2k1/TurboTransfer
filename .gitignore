@@ -43,6 +43,7 @@ hs_err_pid*
 received_files/
 downloads/
 *.log
+build/device-smoke/
 
 # IDE & Editor Files
 .idea/

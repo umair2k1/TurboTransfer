@@ -560,11 +560,11 @@ pub async fn enter_receive_mode(
                 accept_res = listener.accept() => {
                     match accept_res {
                         Ok((transport, peer_addr)) => {
-                            let ip_str = peer_addr.ip().to_string();
-                            let is_usb = peer_addr.ip().is_loopback()
-                                || ip_str.starts_with("10.125.")
-                                || ip_str.starts_with("10.104.")
-                                || ip_str.starts_with("192.168.42.");
+                            let is_usb = crate::transport::classify_tcp_is_usb(
+                                transport.local_addr(),
+                                Some(peer_addr),
+                                None,
+                            );
                             let tx = completion_tx.clone();
                             let ddir = dest_dir.clone();
                             crate::util::runtime::spawn_task(async move {

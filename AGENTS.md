@@ -1,75 +1,64 @@
-# 🚨 MANDATORY AI INSTRUCTION: SNAPDRAGON 8 ELITE COMPILATION & TEST POLICY
+# TurboTransfer AI Engineering, Build & Verification Policy
 
-> **CRITICAL RULES FOR ALL AI MODELS / ASSISTANTS WORKING IN THIS REPOSITORY**
-> 
-> 1. **MANDATORY ANDROID DEPLOYMENT**: Each time changes are made to `core/` or `android/` files, ALWAYS deploy the Android app to the connected device via:
->    `powershell -ExecutionPolicy Bypass -File .\tools\phone-builder.ps1 deploy`
-> 2. **DESKTOP TUI RELEASE BUILD**: Always compile `tui.exe` (`turbotransfer-tui`) in `target/release/` via:
->    `cargo build --release -p turbotransfer-tui`
-> 3. **PARALLEL TUI & ANDROID BUILD**: While deploying to Android via `phone-builder.ps1 deploy`, launch `cargo build --release -p turbotransfer-tui` concurrently in parallel to save time (phone builds Android core, PC builds desktop TUI).
-> 4. **OFFLOAD RUST COMPILATION**: **DO NOT** run heavy workspace Rust test suites or cross-compilations directly on the host laptop. **ALWAYS** offload native core compilation and test suites to the connected **Snapdragon 8 Elite** Android phone via the ADB bridge script (`tools/phone-builder.ps1`).
+> **CRITICAL WORKSPACE RULES FOR ALL AI AGENTS**
+>
+> 1. **OFFLOAD HEAVY RUST COMPILATIONS & TESTS TO SNAPDRAGON 8 ELITE (WHEN CONNECTED)**:
+>    - Do **NOT** run heavy workspace test suites (`cargo test --workspace`) or Android cross-compilations (`cargo build --target aarch64-linux-android`) directly on the host laptop (AMD Ryzen 5 3550H).
+>    - On **Linux / macOS**, use `./tools/phone-builder.sh`.
+>    - On **Windows**, use `powershell -ExecutionPolicy Bypass -File .\tools\phone-builder.ps1`.
+> 2. **CROSS-LAYER CONSISTENCY (`core/` ↔ `tui/` ↔ `android/`)**:
+>    - Whenever `core/src/uniffi_interface.rs` or shared protocol/transfer types change, inspect and update `core/`, `tui/`, `cli/`, and `android/` together.
+> 3. **MANDATORY VERIFICATION GATE (`./tools/verify.sh`)**:
+>    - Before finishing any turn that modified code (`core/`, `tui/`, `cli/`, `android/app/src/`, `Cargo.toml`, `Cargo.lock`), run `./tools/verify.sh` (or `bash tools/verify.sh` — automatically rebuilds `build-core` if `core/` changed, runs Rust + Android unit tests + Debug APK, and builds desktop TUI if `core/`/`tui/` changed) and fix all failures.
+>    - When an ADB phone is connected and `core/` or `android/` changed, also install and verify runtime UI/logs via `./tools/verify-device.sh --skip-build` after `./tools/verify.sh` (so `jniLibs` are not overwritten after verification).
+> 4. **DESKTOP TUI RELEASE BUILD**:
+>    - `turbotransfer-tui` is desktop-only (not compiled inside Termux `target_os = "android"`). When `tui/` or shared `core/` behavior used by TUI changes, `./tools/verify.sh` (or `cargo build --release -p turbotransfer-tui`) builds `target/release/tui` on Linux (`target\release\tui.exe` on Windows).
+> 5. **NON-CODER VERIFICATION & PLAIN-ENGLISH REPORTING**:
+>    - The project owner verifies **outcomes, UI behavior, and test proof**, not raw code diffs.
+>    - Before large features, align on plain-English *Given / When / Then* acceptance criteria (`docs/specs/_TEMPLATE.md`).
+>    - Run an independent review (`code-reviewer` subagent / `code-review` skill once `coderabbit` CLI is installed, or a fresh isolated adversarial subagent) on non-trivial diffs.
+>    - In final summaries, state clearly in plain English: what changed from a user's perspective, exact verification commands run, pass/fail/skipped status (never hide offline skips), and any screenshots/log checks observed.
+>    - Note: `.agents/hooks.json` executes Bash hook scripts (on Windows, ensure Git Bash/WSL `sh` is available or run Gradle + `phone-builder.ps1` directly).
+> 6. **MINIMAL CLEAN CHANGES (`ponytail` discipline)**:
+>    - Reuse existing helpers and patterns; prefer the smallest clean diff over unrequested abstractions or new dependencies.
+
 ---
 
-## ⚡ Why This Rule Exists
+## Mandatory Command Reference
 
-* **Host Laptop Hardware**: AMD Ryzen 5 3550H (4 Cores / 8 Threads, Zen+ 12nm, 2019). It overheats, throttles, and takes several minutes to cross-compile Tokio/UniFFI.
-* **Phone Hardware**: Qualcomm Snapdragon 8 Elite (2x Prime Oryon @ 4.32 GHz + 6x Perf Oryon @ 3.53 GHz, TSMC 3nm, LPDDR5X @ 8533 Mbps).
-* **Speedup**: Compiling natively on the phone takes **0.22s – 2.6s** ($\approx$ **25x faster**) and keeps the laptop cool and responsive.
+### Linux / macOS (Bash)
+```bash
+# Check Snapdragon 8 Elite SSH/ADB build node
+./tools/phone-builder.sh status
 
----
+# Build Rust core + regenerate UniFFI Kotlin bindings on phone
+./tools/phone-builder.sh build-core
 
-## 🛠️ Mandatory Command Execution Reference for AI
+# Run Rust tests on phone (turbotransfer-core or workspace)
+./tools/phone-builder.sh test turbotransfer-core
+./tools/phone-builder.sh test workspace
 
-Whenever you modify code and need to verify, build, or test, use these exact commands:
+# Build Android APK, install, and launch on connected phone
+./tools/phone-builder.sh deploy
 
-### 1. Compiling `turbotransfer-core` & Updating Android `jniLibs`
-**DO NOT RUN**: `cargo build --target aarch64-linux-android -p turbotransfer-core` on the PC.  
-**RUN INSTEAD**:
+# Unified verification gate (Rust + Android Gradle unit tests + Debug APK)
+./tools/verify.sh
+./tools/verify.sh --full        # Also runs CLI phone tests + release TUI build
+
+# Live phone smoke check (installs verified APK + MainActivity intents + layout/screenshot + logcat)
+./tools/verify-device.sh --skip-build
+```
+
+### Windows (PowerShell)
 ```powershell
+powershell -ExecutionPolicy Bypass -File .\tools\phone-builder.ps1 status
 powershell -ExecutionPolicy Bypass -File .\tools\phone-builder.ps1 build-core
-```
-*This automatically syncs modified sources over ADB, compiles natively on the 8 Oryon cores in seconds, and downloads `libturbotransfer_core.so` directly into `android/app/src/main/jniLibs/arm64-v8a/`.*
-
----
-
-### 2. Running Rust Tests
-**DO NOT RUN**: `cargo test` on the PC.  
-**RUN INSTEAD**:
-```powershell
-# Run all tests for turbotransfer-core
 powershell -ExecutionPolicy Bypass -File .\tools\phone-builder.ps1 test -Package turbotransfer-core
-
-# Run specific test (e.g. cold_resume, multipath, chunk)
-powershell -ExecutionPolicy Bypass -File .\tools\phone-builder.ps1 test -Package turbotransfer-core -TestFilter <test_name>
-
-# Run full workspace tests
 powershell -ExecutionPolicy Bypass -File .\tools\phone-builder.ps1 test -Package workspace
-```
-
----
-
-### 3. Parallel Workflow: Android App Deploy & Desktop TUI Build
-Whenever modifying `core/` or both core and UI code, run Android deployment and desktop TUI release build **in parallel** to save round-trip time:
-
-1. **Terminal / Background Job 1 (Android Device via Phone Builder)**:
-```powershell
 powershell -ExecutionPolicy Bypass -File .\tools\phone-builder.ps1 deploy
 ```
-*Builds `turbotransfer-core` natively on Snapdragon 8 Elite, updates `jniLibs` & Kotlin bindings, compiles APK, installs and starts app.*
 
-2. **Terminal / Background Job 2 (Windows PC Host Concurrently)**:
-```powershell
-cargo build --release -p turbotransfer-tui
-```
-*Compiles `target\release\tui.exe` on desktop while phone compiles Android artifacts.*
-
----
-
-### 4. Node Diagnostics & Shell
-```powershell
-# Check phone builder connectivity and toolchain
-powershell -ExecutionPolicy Bypass -File .\tools\phone-builder.ps1 status
-
-# Run clean if build cache is corrupted
-powershell -ExecutionPolicy Bypass -File .\tools\phone-builder.ps1 clean
-```
+### Parallel Android + Desktop TUI Build
+Run these concurrently when updating shared transfer logic:
+1. `./tools/phone-builder.sh deploy` (or `.\tools\phone-builder.ps1 deploy` on Windows)
+2. `cargo build --release -p turbotransfer-tui`

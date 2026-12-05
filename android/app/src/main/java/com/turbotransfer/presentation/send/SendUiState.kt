@@ -12,6 +12,7 @@ data class SendUiState(
         val isQueueRunning: Boolean = false,
         val discoveredReceiver: DiscoveredReceiverInfo? = null,
         val customAddress: String = "127.0.0.1:9876",
+        val isCustomAddressManual: Boolean = false,
         val showCustomAddressField: Boolean = false,
         val showQrDialog: Boolean = false,
         val showConnectionSheet: Boolean = false,

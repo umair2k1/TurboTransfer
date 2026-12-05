@@ -947,130 +947,256 @@ impl WifiDirectTransport {
         Ok(())
     }
 
+    /// Resolves the IPv4 gateway strictly for the given Linux Wi-Fi interface.
+    #[cfg(target_os = "linux")]
+    fn resolve_linux_wifi_gateway(ifname: &str) -> Option<std::net::Ipv4Addr> {
+        use std::process::Command;
+
+        if let Ok(output) = Command::new("nmcli")
+            .args(["-t", "-f", "IP4.GATEWAY", "device", "show", ifname])
+            .output()
+        {
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            if let Some(ip) = parse_nmcli_ip4_gateway(&stdout) {
+                return Some(ip);
+            }
+        }
+
+        if let Ok(output) = Command::new("ip")
+            .args(["-4", "route", "show", "default", "dev", ifname])
+            .output()
+        {
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            if let Some(ip) = parse_ip_route_default_gateway(&stdout) {
+                return Some(ip);
+            }
+        }
+
+        None
+    }
+
+    /// Collects active RFC1918 `/24` prefixes on non-Wi-Fi interfaces so stale fallback
+    /// addresses colliding with USB RNDIS tethering are never mistaken for the Wi-Fi subnet.
+    #[cfg(target_os = "linux")]
+    fn non_wifi_ipv4_prefixes(wifi_ifname: &str) -> Vec<[u8; 3]> {
+        use std::process::Command;
+
+        let mut prefixes = Vec::new();
+        if let Ok(output) = Command::new("ip").args(["-4", "-o", "addr", "show"]).output() {
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            for line in stdout.lines() {
+                let tokens: Vec<&str> = line.split_whitespace().collect();
+                if tokens.len() >= 4 {
+                    let dev = tokens[1];
+                    if dev == "lo" || dev == wifi_ifname {
+                        continue;
+                    }
+                    if tokens[2] == "inet" {
+                        if let Some((ip_str, _)) = tokens[3].split_once('/') {
+                            if let Ok(ip) = ip_str.parse::<std::net::Ipv4Addr>() {
+                                let oct = ip.octets();
+                                let prefix = [oct[0], oct[1], oct[2]];
+                                if !prefixes.contains(&prefix) {
+                                    prefixes.push(prefix);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        prefixes
+    }
+
     /// Ensures the host Wi-Fi adapter has an IP address in the `1..35` range expected
     /// by the Android receiver discovery probe (`NetworkProbeDataSource`), so the phone
     /// discovers the host receiver over Wi-Fi when sending from Android to PC.
     #[cfg(target_os = "linux")]
     pub fn ensure_linux_hotspot_probe_ip(config: &WifiDirectConfig) {
-        use std::process::Command;
         use std::net::Ipv4Addr;
+        use std::process::Command;
 
-        let iface = Self::get_linux_wifi_interface_name();
+        let Some(ifname) = Self::get_linux_wifi_interface_name() else {
+            warn!("Could not resolve Linux Wi-Fi interface for probe IP configuration");
+            return;
+        };
 
-        let mut gateway_opt = None;
-        for _ in 0..15 {
-            if let Ok(gw) = Self::resolve_linux_default_gateway() {
-                if let Ok(ip) = gw.parse::<Ipv4Addr>() {
-                    gateway_opt = Some(ip);
-                    break;
-                }
+        let read_iface_addrs = |dev: &str| -> Vec<LinuxIfaceAddr> {
+            Command::new("ip")
+                .args(["-4", "addr", "show", "dev", dev])
+                .output()
+                .ok()
+                .map(|o| parse_ip_addr_ipv4_list(&String::from_utf8_lossy(&o.stdout)))
+                .unwrap_or_default()
+        };
+        let non_wifi_prefixes = Self::non_wifi_ipv4_prefixes(&ifname);
+
+        // Wait briefly for the Wi-Fi interface's own gateway (never fall back to USB RNDIS default routes).
+        let mut gateway_ip_opt: Option<Ipv4Addr> = None;
+        let mut existing_addrs: Vec<LinuxIfaceAddr> = Vec::new();
+        for poll_idx in 0..12 {
+            if let Some(gw) = Self::resolve_linux_wifi_gateway(&ifname) {
+                gateway_ip_opt = Some(gw);
+                break;
             }
-            // Check if Wi-Fi interface already has an assigned IP to derive the subnet prefix
-            if let Some(ref ifname) = iface {
-                if let Ok(output) = Command::new("ip").args(["-4", "addr", "show", "dev", ifname]).output() {
-                    let out = String::from_utf8_lossy(&output.stdout);
-                    for line in out.lines() {
-                        let trimmed = line.trim();
-                        if trimmed.starts_with("inet ") {
-                            if let Some(cidr) = trimmed.split_whitespace().nth(1) {
-                                if let Some((ip_str, _)) = cidr.split_once('/') {
-                                    if let Ok(ip) = ip_str.parse::<Ipv4Addr>() {
-                                        let oct = ip.octets();
-                                        if oct[0] == 10 || (oct[0] == 192 && oct[1] == 168) || (oct[0] == 172 && oct[1] >= 16 && oct[1] <= 31) {
-                                            gateway_opt = Some(ip);
-                                            break;
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    if gateway_opt.is_some() {
-                        break;
-                    }
-                }
+            existing_addrs = read_iface_addrs(&ifname);
+            if poll_idx >= 3 && select_wifi_subnet_anchor(&existing_addrs, &non_wifi_prefixes).is_some() {
+                break;
             }
             std::thread::sleep(Duration::from_millis(200));
         }
 
-        let Some(gw_ip) = gateway_opt else {
-            warn!("Could not resolve hotspot gateway or local IP for probe IP configuration");
+        if existing_addrs.is_empty() {
+            existing_addrs = read_iface_addrs(&ifname);
+        }
+        let subnet_anchor = gateway_ip_opt
+            .or_else(|| select_wifi_subnet_anchor(&existing_addrs, &non_wifi_prefixes));
+
+        let Some(anchor_ip) = subnet_anchor else {
+            warn!(
+                "Could not resolve Wi-Fi hotspot gateway or subnet on {} for probe IP configuration",
+                ifname
+            );
             return;
         };
 
-        let octets = gw_ip.octets();
-        let candidate_last: u8 = if octets[3] == 2 { 3 } else { 2 };
-        let candidate_ip = format!("{}.{}.{}.{}", octets[0], octets[1], octets[2], candidate_last);
-        let candidate_cidr = format!("{}/24", candidate_ip);
-
-        if let Some(ref ifname) = iface {
-            if let Ok(output) = Command::new("ip").args(["-4", "addr", "show", "dev", ifname]).output() {
-                let out = String::from_utf8_lossy(&output.stdout);
-                if out.contains(&candidate_ip) {
-                    debug!("Wi-Fi interface {} already has probe IP {}", ifname, candidate_ip);
-                    return;
-                }
-            }
-        }
+        let existing_ips: Vec<Ipv4Addr> = existing_addrs.iter().map(|a| a.ip).collect();
+        let desired_cidr_opt = desired_probe_cidr(anchor_ip, &existing_addrs);
 
         // Determine active connection UUID on the Wi-Fi interface, or fall back to SSID
-        let mut connection_target = config.ssid.clone();
-        if let Some(ref ifname) = iface {
-            if let Ok(output) = Command::new("nmcli")
-                .args(["-t", "-f", "UUID,DEVICE", "connection", "show", "--active"])
-                .output()
-            {
-                for line in String::from_utf8_lossy(&output.stdout).lines() {
-                    if let Some((uuid, dev)) = line.split_once(':') {
-                        if dev.trim() == ifname.trim() {
-                            connection_target = uuid.trim().to_string();
-                            break;
-                        }
-                    }
-                }
-            }
-        }
-
-        // Configure static secondary IP on the NetworkManager profile and reactivate
-        let _ = Command::new("nmcli")
-            .args(["connection", "modify", &connection_target, "+ipv4.addresses", &candidate_cidr])
-            .output();
-
-        let _ = Command::new("nmcli")
-            .args(["connection", "up", "uuid", &connection_target])
-            .output();
-
-        if connection_target != config.ssid {
-            let _ = Command::new("nmcli")
-                .args(["connection", "modify", &config.ssid, "+ipv4.addresses", &candidate_cidr])
-                .output();
-            let _ = Command::new("nmcli")
-                .args(["connection", "up", "id", &config.ssid])
-                .output();
-        }
-
-        if let Some(ref ifname) = iface {
-            let _ = Command::new("nmcli")
-                .args(["device", "reapply", ifname])
-                .output();
-
-            // Direct `ip addr add` as fallback
-            let _ = Command::new("ip")
-                .args(["-4", "addr", "add", &candidate_cidr, "dev", ifname])
-                .output();
-
-            // Verify if candidate IP was applied
-            for _ in 0..10 {
-                if let Ok(output) = Command::new("ip").args(["-4", "addr", "show", "dev", ifname]).output() {
-                    let out = String::from_utf8_lossy(&output.stdout);
-                    if out.contains(&candidate_ip) {
-                        info!("Hotspot probe IP {} is confirmed active on {}", candidate_cidr, ifname);
+        let mut active_uuid: Option<String> = None;
+        if let Ok(output) = Command::new("nmcli")
+            .args(["-t", "-f", "UUID,DEVICE", "connection", "show", "--active"])
+            .output()
+        {
+            for line in String::from_utf8_lossy(&output.stdout).lines() {
+                if let Some((uuid, dev)) = line.split_once(':') {
+                    if Self::unescape_nmcli(dev.trim()) == ifname.trim() && !uuid.trim().is_empty() {
+                        active_uuid = Some(uuid.trim().to_string());
                         break;
                     }
                 }
-                std::thread::sleep(Duration::from_millis(200));
+            }
+        }
+
+        let (conn_selector_args, conn_id_for_show): ([&str; 2], String) = match &active_uuid {
+            Some(uuid) => (["uuid", uuid.as_str()], uuid.clone()),
+            None => (["id", config.ssid.as_str()], config.ssid.clone()),
+        };
+
+        let profile_ipv4 = Command::new("nmcli")
+            .args([
+                "-t",
+                "-f",
+                "ipv4.method,ipv4.addresses",
+                "connection",
+                "show",
+                conn_selector_args[0],
+                conn_selector_args[1],
+            ])
+            .output()
+            .ok()
+            .map(|o| parse_nmcli_profile_ipv4(&String::from_utf8_lossy(&o.stdout)))
+            .unwrap_or_default();
+
+        if profile_ipv4.method.as_deref() == Some("manual") {
+            debug!(
+                "Preserving manual IPv4 profile {} on {} for hotspot probe",
+                conn_id_for_show, ifname
+            );
+            return;
+        }
+        let configured_addrs = profile_ipv4.addresses;
+
+        let profile_needs_update = match desired_cidr_opt.as_deref() {
+            Some(cidr) => needs_probe_profile_update(&configured_addrs, cidr),
+            None => !configured_addrs.is_empty(),
+        };
+        let candidate_ip_opt = desired_cidr_opt
+            .as_deref()
+            .and_then(|c| c.split_once('/'))
+            .and_then(|(ip, _)| ip.parse::<Ipv4Addr>().ok());
+        let already_active_on_iface = candidate_ip_opt
+            .map(|ip| existing_ips.contains(&ip))
+            .unwrap_or(true);
+
+        if already_active_on_iface && !profile_needs_update {
+            debug!(
+                "Wi-Fi interface {} already satisfies hotspot probe IP with clean profile {}",
+                ifname, conn_id_for_show
+            );
+            return;
+        }
+
+        if profile_needs_update {
+            let new_val = desired_cidr_opt.as_deref().unwrap_or("");
+            // Overwrite ipv4.addresses (no '+') so stale wrong-subnet aliases (e.g. USB RNDIS) are purged.
+            let _ = Command::new("nmcli")
+                .args([
+                    "connection",
+                    "modify",
+                    conn_selector_args[0],
+                    conn_selector_args[1],
+                    "ipv4.addresses",
+                    new_val,
+                ])
+                .output();
+        }
+
+        let _ = Command::new("nmcli")
+            .args(["device", "reapply", &ifname])
+            .output();
+
+        let mut confirmed = false;
+        for _ in 0..10 {
+            let addrs = read_iface_addrs(&ifname);
+            let has_candidate = candidate_ip_opt
+                .map(|ip| addrs.iter().any(|a| a.ip == ip))
+                .unwrap_or(true);
+            let has_stale = configured_addrs.iter().any(|c| {
+                Some(c.as_str()) != desired_cidr_opt.as_deref()
+                    && c.split_once('/')
+                        .and_then(|(ip, _)| ip.parse::<Ipv4Addr>().ok())
+                        .is_some_and(|ip| Some(ip) != candidate_ip_opt && addrs.iter().any(|a| a.ip == ip))
+            });
+            if has_candidate && !has_stale {
+                confirmed = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(150));
+        }
+
+        if !confirmed {
+            if let Some(ref cidr) = desired_cidr_opt {
+                let _ = Command::new("ip")
+                    .args(["-4", "addr", "add", cidr, "dev", &ifname])
+                    .output();
             }
 
+            if let Some(candidate_ip) = candidate_ip_opt {
+                if !read_iface_addrs(&ifname).iter().any(|a| a.ip == candidate_ip) {
+                    // Only cycle connection up as last resort if reapply did not apply the IP
+                    let _ = Command::new("nmcli")
+                        .args([
+                            "connection",
+                            "up",
+                            conn_selector_args[0],
+                            conn_selector_args[1],
+                        ])
+                        .output();
+                }
+            }
+        }
+
+        if let Some(ref cidr) = desired_cidr_opt {
+            if let Some(candidate_ip) = candidate_ip_opt {
+                if read_iface_addrs(&ifname).iter().any(|a| a.ip == candidate_ip) {
+                    info!("Hotspot probe IP {} is confirmed active on {}", cidr, ifname);
+                }
+            }
+        }
+
+        if let Some(gw_ip) = gateway_ip_opt {
             // Ping gateway once to warm up ARP/neighbor cache
             let _ = Command::new("ping")
                 .args(["-c", "1", "-W", "1", &gw_ip.to_string()])
@@ -1573,6 +1699,189 @@ impl TransportReadHalf for WifiDirectReadHalf {
     }
 }
 
+#[cfg(any(target_os = "linux", test))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct LinuxIfaceAddr {
+    ip: std::net::Ipv4Addr,
+    prefix_len: u8,
+    is_dynamic: bool,
+}
+
+#[cfg(any(target_os = "linux", test))]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct NmcliProfileIpv4 {
+    method: Option<String>,
+    addresses: Vec<String>,
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn parse_nmcli_ip4_gateway(stdout: &str) -> Option<std::net::Ipv4Addr> {
+    for line in stdout.lines() {
+        let val = line
+            .split_once(':')
+            .map(|(_, rhs)| rhs)
+            .unwrap_or(line)
+            .trim();
+        if val.is_empty() || val == "--" {
+            continue;
+        }
+        if let Ok(ip) = val.parse::<std::net::Ipv4Addr>() {
+            if !ip.is_unspecified() {
+                return Some(ip);
+            }
+        }
+    }
+    None
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn parse_ip_route_default_gateway(stdout: &str) -> Option<std::net::Ipv4Addr> {
+    for line in stdout.lines() {
+        let tokens: Vec<&str> = line.split_whitespace().collect();
+        let mut i = 0;
+        while i + 1 < tokens.len() {
+            if tokens[i] == "via" {
+                if let Ok(ip) = tokens[i + 1].parse::<std::net::Ipv4Addr>() {
+                    if !ip.is_unspecified() {
+                        return Some(ip);
+                    }
+                }
+            }
+            i += 1;
+        }
+    }
+    None
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn parse_ip_addr_ipv4_list(stdout: &str) -> Vec<LinuxIfaceAddr> {
+    let mut addrs = Vec::new();
+    for line in stdout.lines() {
+        let tokens: Vec<&str> = line.split_whitespace().collect();
+        if let Some(inet_idx) = tokens.iter().position(|&t| t == "inet") {
+            if let Some(cidr) = tokens.get(inet_idx + 1) {
+                if let Some((ip_str, prefix_str)) = cidr.split_once('/') {
+                    if let (Ok(ip), Ok(prefix_len)) =
+                        (ip_str.parse::<std::net::Ipv4Addr>(), prefix_str.parse::<u8>())
+                    {
+                        let is_dynamic = tokens.iter().any(|&t| t == "dynamic");
+                        addrs.push(LinuxIfaceAddr {
+                            ip,
+                            prefix_len,
+                            is_dynamic,
+                        });
+                    }
+                }
+            }
+        }
+    }
+    addrs
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn is_rfc1918_ipv4(ip: std::net::Ipv4Addr) -> bool {
+    let oct = ip.octets();
+    oct[0] == 10 || (oct[0] == 192 && oct[1] == 168) || (oct[0] == 172 && (16..=31).contains(&oct[1]))
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn select_wifi_subnet_anchor(
+    addrs: &[LinuxIfaceAddr],
+    non_wifi_prefixes: &[[u8; 3]],
+) -> Option<std::net::Ipv4Addr> {
+    let matches_non_wifi = |ip: std::net::Ipv4Addr| {
+        let o = ip.octets();
+        non_wifi_prefixes.contains(&[o[0], o[1], o[2]])
+    };
+
+    addrs
+        .iter()
+        .find(|a| a.is_dynamic && is_rfc1918_ipv4(a.ip) && !matches_non_wifi(a.ip))
+        .or_else(|| {
+            addrs
+                .iter()
+                .find(|a| is_rfc1918_ipv4(a.ip) && !matches_non_wifi(a.ip))
+        })
+        .or_else(|| addrs.iter().find(|a| a.is_dynamic && is_rfc1918_ipv4(a.ip)))
+        .map(|a| a.ip)
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn desired_probe_cidr(anchor_ip: std::net::Ipv4Addr, existing: &[LinuxIfaceAddr]) -> Option<String> {
+    let oct = anchor_ip.octets();
+    let prefix = [oct[0], oct[1], oct[2]];
+    let subnet_prefix_len = existing
+        .iter()
+        .find(|a| {
+            let o = a.ip.octets();
+            [o[0], o[1], o[2]] == prefix
+        })
+        .map(|a| a.prefix_len)
+        .filter(|&p| (8..=30).contains(&p))
+        .unwrap_or(24);
+
+    let same_subnet_dynamic_probe = existing.iter().any(|a| {
+        let o = a.ip.octets();
+        a.is_dynamic && [o[0], o[1], o[2]] == prefix && (1..=35).contains(&o[3])
+    });
+    if same_subnet_dynamic_probe {
+        return None;
+    }
+
+    if let Some(existing_static) = existing.iter().find(|a| {
+        let o = a.ip.octets();
+        !a.is_dynamic && [o[0], o[1], o[2]] == prefix && (1..=35).contains(&o[3]) && a.ip != anchor_ip
+    }) {
+        return Some(format!("{}/{}", existing_static.ip, subnet_prefix_len));
+    }
+
+    let existing_ips: Vec<std::net::Ipv4Addr> = existing.iter().map(|a| a.ip).collect();
+    let candidate_last = [2u8, 3, 4, 5]
+        .into_iter()
+        .find(|&last| {
+            let ip = std::net::Ipv4Addr::new(oct[0], oct[1], oct[2], last);
+            ip != anchor_ip && !existing_ips.contains(&ip)
+        })
+        .unwrap_or(if oct[3] == 2 { 3 } else { 2 });
+
+    Some(format!(
+        "{}.{}.{}.{}/{}",
+        oct[0], oct[1], oct[2], candidate_last, subnet_prefix_len
+    ))
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn parse_nmcli_profile_ipv4(stdout: &str) -> NmcliProfileIpv4 {
+    let mut parsed = NmcliProfileIpv4::default();
+    for line in stdout.lines() {
+        let (key, rhs) = match line.split_once(':') {
+            Some((k, v)) => (k.trim(), v.trim()),
+            None => ("ipv4.addresses", line.trim()),
+        };
+        if key.eq_ignore_ascii_case("ipv4.method") {
+            if !rhs.is_empty() && rhs != "--" {
+                parsed.method = Some(rhs.to_ascii_lowercase());
+            }
+            continue;
+        }
+        if rhs.is_empty() || rhs == "--" {
+            continue;
+        }
+        for part in rhs.split(',') {
+            let p = part.trim();
+            if !p.is_empty() && p != "--" {
+                parsed.addresses.push(p.to_string());
+            }
+        }
+    }
+    parsed
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn needs_probe_profile_update(configured_cidrs: &[String], desired_cidr: &str) -> bool {
+    configured_cidrs.len() != 1 || configured_cidrs[0] != desired_cidr
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1686,5 +1995,75 @@ mod tests {
         assert!(transport.is_connected());
 
         let _ = accept_handle.await.unwrap();
+    }
+
+    #[test]
+    fn test_linux_probe_ip_ignores_usb_rndis_and_purges_stale_alias() {
+        // Real observed scenario: wlp4s0 had DHCP 10.128.127.60 (gw 10.128.127.130)
+        // plus a poisoned static alias 10.248.133.2/24 matching enp5s0f3u2 (USB RNDIS).
+        let gw = parse_nmcli_ip4_gateway("IP4.GATEWAY:10.128.127.130\n");
+        assert_eq!(gw, Some(std::net::Ipv4Addr::new(10, 128, 127, 130)));
+        assert_eq!(parse_nmcli_ip4_gateway("IP4.GATEWAY:--\n"), None);
+
+        let route_gw = parse_ip_route_default_gateway(
+            "default via 10.128.127.130 dev wlp4s0 proto dhcp src 10.128.127.60 metric 600\n",
+        );
+        assert_eq!(route_gw, Some(std::net::Ipv4Addr::new(10, 128, 127, 130)));
+
+        let ip_addr_out = "\
+    inet 10.128.127.60/24 brd 10.128.127.255 scope global dynamic noprefixroute wlp4s0
+    inet 10.248.133.2/24 brd 10.248.133.255 scope global noprefixroute wlp4s0\n";
+        let addrs = parse_ip_addr_ipv4_list(ip_addr_out);
+        assert_eq!(addrs.len(), 2);
+
+        // Even when gateway isn't populated yet, stale USB RNDIS prefix is ignored in favor of dynamic Wi-Fi IP.
+        let non_wifi_prefixes = vec![[10, 248, 133]];
+        let anchor = select_wifi_subnet_anchor(&addrs, &non_wifi_prefixes).unwrap();
+        assert_eq!(anchor, std::net::Ipv4Addr::new(10, 128, 127, 60));
+
+        // Desired probe IP must be 10.128.127.2/24 (in 1..=35), replacing stale 10.248.133.2/24.
+        let desired = desired_probe_cidr(gw.unwrap(), &addrs).unwrap();
+        assert_eq!(desired, "10.128.127.2/24");
+
+        let profile = parse_nmcli_profile_ipv4(
+            "ipv4.method:auto\nipv4.addresses:10.248.133.2/24, 192.168.43.2/24\n",
+        );
+        assert_eq!(profile.method.as_deref(), Some("auto"));
+        assert_eq!(
+            profile.addresses,
+            vec!["10.248.133.2/24", "192.168.43.2/24"]
+        );
+        assert!(needs_probe_profile_update(&profile.addresses, &desired));
+        assert!(!needs_probe_profile_update(
+            &["10.128.127.2/24".to_string()],
+            &desired
+        ));
+    }
+
+    #[test]
+    fn test_linux_probe_ip_skips_static_alias_and_preserves_prefix_and_manual_method() {
+        let addrs = parse_ip_addr_ipv4_list(
+            "    inet 10.128.127.14/24 brd 10.128.127.255 scope global dynamic wlp4s0\n",
+        );
+        let gw = std::net::Ipv4Addr::new(10, 128, 127, 130);
+        assert_eq!(desired_probe_cidr(gw, &addrs), None);
+
+        // Only stale non-dynamic USB RNDIS alias on Wi-Fi -> anchor must be None.
+        let stale_only = parse_ip_addr_ipv4_list(
+            "    inet 10.248.133.2/24 brd 10.248.133.255 scope global noprefixroute wlp4s0\n",
+        );
+        assert_eq!(select_wifi_subnet_anchor(&stale_only, &[ [10, 248, 133] ]), None);
+
+        // Non-/24 subnet mask (e.g. /22) must be preserved in generated probe CIDR.
+        let slash22 = parse_ip_addr_ipv4_list(
+            "    inet 10.18.163.90/22 brd 10.18.163.255 scope global dynamic wlp4s0\n",
+        );
+        let desired22 =
+            desired_probe_cidr(std::net::Ipv4Addr::new(10, 18, 163, 1), &slash22).unwrap();
+        assert_eq!(desired22, "10.18.163.2/22");
+
+        let manual = parse_nmcli_profile_ipv4("ipv4.method:manual\nipv4.addresses:192.168.1.90/24\n");
+        assert_eq!(manual.method.as_deref(), Some("manual"));
+        assert_eq!(manual.addresses, vec!["192.168.1.90/24"]);
     }
 }
