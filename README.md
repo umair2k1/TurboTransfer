@@ -3,7 +3,7 @@
 [![Rust](https://img.shields.io/badge/Rust-2021-orange?logo=rust)](https://www.rust-lang.org/)
 [![Android](https://img.shields.io/badge/Android-API%2026%2B-green?logo=android)](https://developer.android.com/)
 [![Platforms](https://img.shields.io/badge/Desktop-Windows%20%7C%20Linux-blue)](https://www.rust-lang.org/)
-[![License: MIT](https://img.shields.io/badge/License-MIT-blue)](#license)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue)](LICENSE)
 
 TurboTransfer is a multipath file transfer tool written in Rust with an Android companion app (Kotlin / Jetpack Compose via UniFFI), a desktop terminal UI (`tui`), and a CLI (`turbo`). It transfers files between Windows or Linux hosts and Android devices over a USB ADB tunnel, a direct Wi-Fi hotspot or LAN link, or both channels concurrently.
 
@@ -261,4 +261,4 @@ The GitHub Actions workflow in [`.github/workflows/release.yml`](.github/workflo
 
 ## License
 
-Licensed under the MIT License (see `Cargo.toml`).
+Licensed under the [MIT License](LICENSE).
