@@ -381,7 +381,7 @@ pub fn get_progress(transfer_id: Uuid) -> Option<TransferProgress> {
         TransferStatus::Completed | TransferStatus::Failed | TransferStatus::Cancelled
     );
 
-    if !is_terminal {
+    if !is_terminal && (record.file_size == 0 || bytes < record.file_size) {
         let delta_t = now.duration_since(*last_time).as_secs_f64();
         if delta_t >= 0.15 {
             let delta_b = bytes.saturating_sub(*last_bytes) as f64;
@@ -683,6 +683,37 @@ mod tests {
         let found = active.iter().find(|s| s.transfer_id == tid);
         assert!(found.is_some());
         assert_eq!(found.unwrap().status, TransferStatus::InProgress);
+        remove_active_transfer(tid);
+    }
+
+    #[test]
+    fn test_get_progress_freezes_rolling_speed_at_full_bytes_before_completed() {
+        let tid = Uuid::new_v4();
+        let file_size = 100 * 1024 * 1024;
+        register_active_transfer(
+            tid,
+            "freeze_test.bin".to_string(),
+            file_size,
+            TransferRole::Receiver,
+            50,
+            "Wi-Fi".to_string(),
+        );
+        {
+            let map = get_registry().transfers.lock();
+            let rec = map.get(&tid).unwrap();
+            *rec.rolling_throughput_bps.lock() = 110.0 * 1024.0 * 1024.0;
+            *rec.last_sample_time.lock() =
+                std::time::Instant::now() - std::time::Duration::from_millis(500);
+        }
+        update_transfer_progress(tid, file_size, 50);
+
+        let p = get_progress(tid).unwrap();
+        assert_eq!(p.status, TransferStatus::InProgress);
+        assert!(
+            (p.aggregate_throughput_bps - 110.0 * 1024.0 * 1024.0).abs() < 1.0,
+            "rolling speed should not decay once all bytes are received: {}",
+            p.aggregate_throughput_bps
+        );
         remove_active_transfer(tid);
     }
 }

@@ -831,15 +831,9 @@ pub(crate) async fn handle_incoming_receive_transport(
                     )));
                 }
 
-                // 1. Send wire-speed ChunkAck immediately upon memory verification
-                let ack = Message::ChunkAck(ChunkAckData {
-                    transfer_id: chunk_data.transfer_id,
-                    chunk_id: chunk_data.chunk_id,
-                    receiver_verify_us: Some(verify_us as u32),
-                });
-                transport.send_frame(&ack).await?;
-
-                // 2. Queue for sequential disk write (bounded at 128 chunks = 256 MiB RAM bound)
+                // 1. Queue for sequential disk write (bounded at 128 chunks = 256 MiB RAM bound)
+                // before sending ChunkAck so Message::Complete on another channel cannot close
+                // disk_tx ahead of the final chunk.
                 let q_depth = session.disk_tx.len() as u32;
                 if session
                     .disk_tx
@@ -857,6 +851,14 @@ pub(crate) async fn handle_incoming_receive_transport(
                         "Disk writer task terminated unexpectedly",
                     )));
                 }
+
+                // 2. Send wire-speed ChunkAck immediately upon memory verification & queueing
+                let ack = Message::ChunkAck(ChunkAckData {
+                    transfer_id: chunk_data.transfer_id,
+                    chunk_id: chunk_data.chunk_id,
+                    receiver_verify_us: Some(verify_us as u32),
+                });
+                transport.send_frame(&ack).await?;
             }
             Message::Complete(complete_data) => {
                 let was_completed = session.is_completed.swap(true, Ordering::SeqCst);
@@ -933,8 +935,25 @@ pub(crate) async fn handle_incoming_receive_transport(
                     if session.is_ephemeral {
                         let _ = std::fs::remove_file(&session.part_path);
                         let _ = std::fs::remove_file(&session.file_path);
-                    } else {
-                        std::fs::rename(&session.part_path, &session.file_path)?;
+                    } else if let Err(e) = crate::util::storage::replace_with_part_async(
+                        session.part_path.clone(),
+                        session.file_path.clone(),
+                    )
+                    .await
+                    {
+                        let msg = format!("Finalize file rename failed: {}", e);
+                        session.telemetry.mark_failed(&msg);
+                        let data_dir = default_data_dir();
+                        export_and_clean_telemetry(complete_data.transfer_id, &data_dir);
+                        set_transfer_status(
+                            complete_data.transfer_id,
+                            TransferStatus::Failed,
+                            Some(msg),
+                        );
+                        get_active_receive_sessions()
+                            .lock()
+                            .remove(&complete_data.transfer_id);
+                        return Err(TransferSessionError::Io(e));
                     }
                     if let Some(actor_handle) = get_transfer_actor_handle(complete_data.transfer_id)
                     {

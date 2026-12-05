@@ -235,6 +235,59 @@ pub fn resolve_secure_paths<P: AsRef<Path>>(
     Ok((part_path, final_path))
 }
 
+#[cfg(target_os = "linux")]
+fn is_btrfs(path: &Path) -> bool {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+
+    let probe_dir = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let Ok(c_path) = CString::new(probe_dir.as_os_str().as_bytes()) else {
+        return false;
+    };
+    let mut stat: libc::statfs = unsafe { std::mem::zeroed() };
+    let rc = unsafe { libc::statfs(c_path.as_ptr(), &mut stat) };
+    rc == 0 && ((stat.f_type as u64) & 0xFFFF_FFFF) == ((libc::BTRFS_SUPER_MAGIC as u64) & 0xFFFF_FFFF)
+}
+
+/// Promotes a verified `.part` file to `final_path`.
+/// On Linux Btrfs, removes any pre-existing non-directory target file before renaming
+/// so `btrfs_rename` does not stall with a full synchronous page-cache flush.
+pub fn replace_with_part(part_path: &Path, final_path: &Path) -> std::io::Result<()> {
+    #[cfg(target_os = "linux")]
+    if let Ok(meta) = std::fs::symlink_metadata(final_path) {
+        if !meta.is_dir() && is_btrfs(final_path) {
+            if let Err(err) = std::fs::remove_file(final_path) {
+                if err.kind() != std::io::ErrorKind::NotFound {
+                    log::debug!(
+                        "Pre-rename remove_file skipped for {:?}: {}",
+                        final_path,
+                        err
+                    );
+                }
+            }
+        }
+    }
+    std::fs::rename(part_path, final_path)
+}
+
+/// Async wrapper around `replace_with_part` so finalization never blocks a Tokio worker thread.
+pub async fn replace_with_part_async(
+    part_path: std::path::PathBuf,
+    final_path: std::path::PathBuf,
+) -> std::io::Result<()> {
+    tokio::task::spawn_blocking(move || replace_with_part(&part_path, &final_path))
+        .await
+        .map_err(|e| {
+            std::io::Error::new(
+                std::io::ErrorKind::Other,
+                format!("Finalize file rename task failed: {}", e),
+            )
+        })?
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -299,5 +352,28 @@ mod tests {
 
         write_at_offset(&sized_file, 1024 * 1024, b"PROBE").unwrap();
         assert_eq!(sized_file.metadata().unwrap().len(), target_len);
+    }
+
+    #[test]
+    fn test_replace_with_part_new_and_overwrite() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let part = temp_dir.path().join("movie.mp4.part");
+        let dst = temp_dir.path().join("movie.mp4");
+
+        std::fs::write(&part, b"fresh-bytes").unwrap();
+        replace_with_part(&part, &dst).unwrap();
+        assert!(!part.exists());
+        assert_eq!(std::fs::read(&dst).unwrap(), b"fresh-bytes");
+
+        std::fs::write(&part, b"updated-bytes").unwrap();
+        replace_with_part(&part, &dst).unwrap();
+        assert!(!part.exists());
+        assert_eq!(std::fs::read(&dst).unwrap(), b"updated-bytes");
+
+        let dir_target = temp_dir.path().join("existing_dir");
+        std::fs::create_dir(&dir_target).unwrap();
+        std::fs::write(&part, b"cannot-replace-dir").unwrap();
+        assert!(replace_with_part(&part, &dir_target).is_err());
+        assert!(dir_target.is_dir());
     }
 }

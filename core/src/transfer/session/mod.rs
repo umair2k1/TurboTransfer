@@ -1,4 +1,3 @@
-use std::fs::rename;
 use std::path::{Path, PathBuf};
 use thiserror::Error;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
@@ -1180,7 +1179,11 @@ where
                     )));
                 }
 
-                rename(&part_path, &final_path)?;
+                crate::util::storage::replace_with_part_async(
+                    part_path.clone(),
+                    final_path.clone(),
+                )
+                .await?;
                 if let Some(actor_handle) = get_transfer_actor_handle(complete_data.transfer_id) {
                     actor_handle.complete().await;
                 }
