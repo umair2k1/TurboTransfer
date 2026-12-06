@@ -24,6 +24,8 @@ open class HistoryRepositoryImpl(
         localDataSource?.addTransferRecord(record)
     }
 
+    open fun isIncomingSeen(id: String): Boolean = localDataSource?.isIncomingSeen(id) ?: false
+
     open fun deleteRecord(id: String) {
         localDataSource?.deleteRecord(id)
     }

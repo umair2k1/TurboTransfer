@@ -1956,7 +1956,8 @@ data class FfiTransferProgress (
     var `retryCount`: kotlin.ULong, 
     var `usbErrors`: kotlin.ULong, 
     var `wifiErrors`: kotlin.ULong, 
-    var `status`: FfiTransferStatus
+    var `status`: FfiTransferStatus, 
+    var `peerName`: kotlin.String?
 ) {
     
     companion object
@@ -1986,6 +1987,7 @@ public object FfiConverterTypeFfiTransferProgress: FfiConverterRustBuffer<FfiTra
             FfiConverterULong.read(buf),
             FfiConverterULong.read(buf),
             FfiConverterTypeFfiTransferStatus.read(buf),
+            FfiConverterOptionalString.read(buf),
         )
     }
 
@@ -2007,7 +2009,8 @@ public object FfiConverterTypeFfiTransferProgress: FfiConverterRustBuffer<FfiTra
             FfiConverterULong.allocationSize(value.`retryCount`) +
             FfiConverterULong.allocationSize(value.`usbErrors`) +
             FfiConverterULong.allocationSize(value.`wifiErrors`) +
-            FfiConverterTypeFfiTransferStatus.allocationSize(value.`status`)
+            FfiConverterTypeFfiTransferStatus.allocationSize(value.`status`) +
+            FfiConverterOptionalString.allocationSize(value.`peerName`)
     )
 
     override fun write(value: FfiTransferProgress, buf: ByteBuffer) {
@@ -2029,6 +2032,7 @@ public object FfiConverterTypeFfiTransferProgress: FfiConverterRustBuffer<FfiTra
             FfiConverterULong.write(value.`usbErrors`, buf)
             FfiConverterULong.write(value.`wifiErrors`, buf)
             FfiConverterTypeFfiTransferStatus.write(value.`status`, buf)
+            FfiConverterOptionalString.write(value.`peerName`, buf)
     }
 }
 
@@ -2039,7 +2043,8 @@ data class FfiTransferSummary (
     var `fileName`: kotlin.String, 
     var `fileSize`: kotlin.ULong, 
     var `status`: FfiTransferStatus, 
-    var `role`: FfiTransferRole
+    var `role`: FfiTransferRole, 
+    var `peerName`: kotlin.String?
 ) {
     
     companion object
@@ -2056,6 +2061,7 @@ public object FfiConverterTypeFfiTransferSummary: FfiConverterRustBuffer<FfiTran
             FfiConverterULong.read(buf),
             FfiConverterTypeFfiTransferStatus.read(buf),
             FfiConverterTypeFfiTransferRole.read(buf),
+            FfiConverterOptionalString.read(buf),
         )
     }
 
@@ -2064,7 +2070,8 @@ public object FfiConverterTypeFfiTransferSummary: FfiConverterRustBuffer<FfiTran
             FfiConverterString.allocationSize(value.`fileName`) +
             FfiConverterULong.allocationSize(value.`fileSize`) +
             FfiConverterTypeFfiTransferStatus.allocationSize(value.`status`) +
-            FfiConverterTypeFfiTransferRole.allocationSize(value.`role`)
+            FfiConverterTypeFfiTransferRole.allocationSize(value.`role`) +
+            FfiConverterOptionalString.allocationSize(value.`peerName`)
     )
 
     override fun write(value: FfiTransferSummary, buf: ByteBuffer) {
@@ -2073,6 +2080,7 @@ public object FfiConverterTypeFfiTransferSummary: FfiConverterRustBuffer<FfiTran
             FfiConverterULong.write(value.`fileSize`, buf)
             FfiConverterTypeFfiTransferStatus.write(value.`status`, buf)
             FfiConverterTypeFfiTransferRole.write(value.`role`, buf)
+            FfiConverterOptionalString.write(value.`peerName`, buf)
     }
 }
 

@@ -66,6 +66,7 @@ pub enum ActorMessage {
     Pause,
     Cancel,
     Complete,
+    SetPeerName(String),
     GetMeta(oneshot::Sender<TransferMeta>),
 }
 
@@ -120,6 +121,10 @@ impl MetaActorHandle {
         let _ = self.tx.send(ActorMessage::Complete).await;
     }
 
+    pub fn try_set_peer_name(&self, name: String) {
+        let _ = self.tx.try_send(ActorMessage::SetPeerName(name));
+    }
+
     pub async fn get_meta(&self) -> Result<TransferMeta, String> {
         let (reply_tx, reply_rx) = oneshot::channel();
         self.tx
@@ -151,7 +156,10 @@ impl MetaActor {
         let (meta, completed_set) = if meta_path.exists() {
             match fs::read_to_string(&meta_path) {
                 Ok(content) => match serde_json::from_str::<TransferMeta>(&content) {
-                    Ok(loaded_meta) => {
+                    Ok(mut loaded_meta) => {
+                        if loaded_meta.peer_name.is_none() && initial_meta.peer_name.is_some() {
+                            loaded_meta.peer_name = initial_meta.peer_name;
+                        }
                         let set = expand_ranges(&loaded_meta.completed_ranges);
                         (loaded_meta, set)
                     }
@@ -305,6 +313,11 @@ impl MetaActor {
             ActorMessage::Complete => {
                 self.meta.status = TransferStatus::Completed;
                 MessageOutcome::Exit
+            }
+            ActorMessage::SetPeerName(name) => {
+                self.meta.peer_name = Some(name);
+                self.dirty_events += 1;
+                MessageOutcome::Continue
             }
             ActorMessage::GetMeta(reply) => {
                 self.meta.completed_ranges = coalesce_ranges(&self.completed_set);

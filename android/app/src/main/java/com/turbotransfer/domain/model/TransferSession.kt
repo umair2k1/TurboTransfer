@@ -7,5 +7,6 @@ data class TransferSession(
     val formattedSize: String,
     val filePath: String,
     val isOutgoing: Boolean, // true = Sending, false = Receiving
-    val startTimeMs: Long = System.currentTimeMillis()
+    val startTimeMs: Long = System.currentTimeMillis(),
+    val peerName: String? = null
 )

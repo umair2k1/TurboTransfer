@@ -28,6 +28,7 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.turbotransfer.domain.model.TransferStatus
+import com.turbotransfer.domain.model.toPlaceholderProgress
 import com.turbotransfer.presentation.components.ListeningFloatingPill
 import com.turbotransfer.presentation.components.OptionATransferMiniBar
 import com.turbotransfer.presentation.components.QrCodeDialog
@@ -198,10 +199,11 @@ private fun TurboBottomOverlay(viewModel: MainViewModel) {
         )
     }
 
+    val shownProgress = currentProgress ?: activeSession?.toPlaceholderProgress()
     val showTransferBar = activeSession != null &&
-        currentProgress != null &&
-        (currentProgress?.status == TransferStatus.IN_PROGRESS ||
-            currentProgress?.status == TransferStatus.PAUSED)
+        shownProgress != null &&
+        (shownProgress.status == TransferStatus.IN_PROGRESS ||
+            shownProgress.status == TransferStatus.PAUSED)
 
     val showListeningPill = !showTransferBar && (isReceiveArmed || isListening)
 
@@ -218,9 +220,13 @@ private fun TurboBottomOverlay(viewModel: MainViewModel) {
         )
     }
 
+    val miniBarPeerName = shownProgress?.peerName?.trim()?.takeIf { it.isNotEmpty() }
+        ?: activeSession?.peerName?.trim()?.takeIf { it.isNotEmpty() }
+        ?: activePeerName
+
     OptionATransferMiniBar(
-        progress = currentProgress,
-        peerName = activePeerName,
+        progress = shownProgress,
+        peerName = miniBarPeerName,
         isOutgoing = activeSession?.isOutgoing ?: true,
         visible = showTransferBar,
         onExpand = { viewModel.selectTab(0) }

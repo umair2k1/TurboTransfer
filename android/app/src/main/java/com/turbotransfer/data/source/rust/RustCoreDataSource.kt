@@ -49,7 +49,7 @@ class RustCoreDataSource @Inject constructor(
             Result.success(status)
         } catch (e: Exception) {
             val msg = e.message.orEmpty()
-            if (msg.contains("already active") || msg.contains("already in use") || msg.contains("already bound") || msg.contains("Address already in use")) {
+            if (msg.contains("already active")) {
                 Result.success("Listening on ${address?.ifBlank { "0.0.0.0:9876" } ?: "0.0.0.0:9876"}")
             } else {
                 Result.failure(e)
@@ -97,7 +97,8 @@ class RustCoreDataSource @Inject constructor(
                 retryCount = ffiProgress.retryCount.toLong(),
                 usbErrors = ffiProgress.usbErrors.toLong(),
                 wifiErrors = ffiProgress.wifiErrors.toLong(),
-                status = status
+                status = status,
+                peerName = ffiProgress.peerName?.trim()?.takeIf { it.isNotEmpty() }
             )
         } catch (e: Exception) {
             null

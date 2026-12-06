@@ -2,11 +2,11 @@ use parking_lot::RwLock;
 use std::path::PathBuf;
 use uuid::Uuid;
 
-use super::discovery::{get_hotspot_probe_ips, TransportPreference};
+use super::discovery::{get_hotspot_probe_ips, get_local_device_id, TransportPreference};
 use super::registry::{
     get_registry, get_transfer_actor_handle, register_active_transfer_with_path,
-    set_transfer_actor_handle, set_transfer_status, update_transfer_progress,
-    update_transfer_transport_name, TransferHandle,
+    set_transfer_actor_handle, set_transfer_peer_name, set_transfer_status,
+    update_transfer_progress, update_transfer_transport_name, TransferHandle,
 };
 use super::session::{
     send_file_session_multipath, send_file_session_multipath_ext, SessionOptions,
@@ -515,19 +515,19 @@ pub async fn resolve_and_connect_transports_with_streams(
                 .await;
             }
             if transports.is_empty() {
-                if let Some(t) = connect_tcp_maybe_timed(DEFAULT_LOOPBACK_ADDR, Some(800)).await {
+                #[cfg(not(target_os = "android"))]
+                {
+                    let config = UsbTransportConfig::new(9876, 9876);
+                    let t = UsbTransport::connect(config).await?;
                     transports.push((Box::new(t), true));
                     transport_names.push("USB (ADB Tunnel)".to_string());
-                } else {
-                    #[cfg(not(target_os = "android"))]
-                    {
-                        let config = UsbTransportConfig::new(9876, 9876);
-                        let t = UsbTransport::connect(config).await?;
+                }
+                #[cfg(target_os = "android")]
+                {
+                    if let Some(t) = connect_tcp_maybe_timed(DEFAULT_LOOPBACK_ADDR, Some(800)).await {
                         transports.push((Box::new(t), true));
                         transport_names.push("USB (ADB Tunnel)".to_string());
-                    }
-                    #[cfg(target_os = "android")]
-                    {
+                    } else {
                         return Err(TransferSessionError::Transport(
                             crate::transport::TransportError::Disconnected(
                                 "Failed to connect over USB".into(),
@@ -626,12 +626,17 @@ pub async fn resolve_and_connect_transports_with_streams(
 
             // 1. Connect USB channel if not already connected
             if !usb_connected {
-                if let Ok(t) = TcpTransport::connect(DEFAULT_LOOPBACK_ADDR).await {
-                    transports.push((Box::new(t), true));
-                    transport_names.push("USB (ADB Tunnel)".to_string());
-                } else {
+                #[cfg(not(target_os = "android"))]
+                {
                     let usb_config = UsbTransportConfig::new(9876, 9876);
                     if let Ok(t) = UsbTransport::connect(usb_config).await {
+                        transports.push((Box::new(t), true));
+                        transport_names.push("USB (ADB Tunnel)".to_string());
+                    }
+                }
+                #[cfg(target_os = "android")]
+                {
+                    if let Ok(t) = TcpTransport::connect(DEFAULT_LOOPBACK_ADDR).await {
                         transports.push((Box::new(t), true));
                         transport_names.push("USB (ADB Tunnel)".to_string());
                     }
@@ -733,15 +738,11 @@ pub async fn resolve_and_connect_transports_with_streams(
                     if let Ok(t) = UsbTransport::connect(usb_config).await {
                         transports.push((Box::new(t), true));
                         transport_names.push("USB (ADB Tunnel)".to_string());
-                    } else if transports.is_empty() {
-                        if let Ok(t) = TcpTransport::connect(DEFAULT_LOOPBACK_ADDR).await {
-                            transports.push((Box::new(t), true));
-                            transport_names.push("USB Tunnel".to_string());
-                        }
                     }
                 }
             }
 
+            #[cfg(target_os = "android")]
             if transports.is_empty() && address.is_none() {
                 // Fallback to loopback only when no explicit target was provided
                 if let Some(t) = connect_tcp_maybe_timed(DEFAULT_LOOPBACK_ADDR, Some(400)).await {
@@ -771,7 +772,7 @@ pub async fn start_transfer(
     transport_pref: TransportPreference,
     address: Option<String>,
 ) -> Result<TransferHandle, TransferSessionError> {
-    let sender_id = Uuid::new_v4();
+    let sender_id = get_local_device_id();
     let _target_device_id = device_id.unwrap_or_else(Uuid::new_v4);
     let transfer_id = Uuid::new_v4();
     let file_name = custom_file_name.clone().unwrap_or_else(|| {
@@ -1023,6 +1024,7 @@ pub async fn resume_transfer(
         initial_chunks_done,
     );
     set_transfer_actor_handle(tid, actor_handle);
+    set_transfer_peer_name(tid, meta.peer_name.clone());
 
     // Connect transports with full multi-channel resolution
     let (transports, transport_names) =
@@ -1037,7 +1039,7 @@ pub async fn resume_transfer(
     };
     update_transfer_transport_name(tid, transport_name);
 
-    let sender_id = Uuid::new_v4();
+    let sender_id = get_local_device_id();
     let file_path = resolved_path;
     let custom_name = meta.file_name.clone();
 

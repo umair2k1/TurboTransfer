@@ -11,6 +11,7 @@ import com.turbotransfer.domain.model.HotspotStateInfo
 import com.turbotransfer.domain.model.TransferProgressInfo
 import com.turbotransfer.domain.model.TransferSession
 import com.turbotransfer.domain.model.TransferStatus
+import com.turbotransfer.domain.model.toPlaceholderProgress
 import com.turbotransfer.presentation.components.StoragePermissionUtils
 import dagger.hilt.android.lifecycle.HiltViewModel
 import javax.inject.Inject
@@ -55,16 +56,18 @@ constructor(
             activeSession.collectLatest { session ->
                 if (session != null) {
                     lastActivityMs = System.currentTimeMillis()
+                    // Show the active transfer canvas immediately, even before core progress.
+                    _currentProgress.value = session.toPlaceholderProgress()
                     transferRepository.observeTransferProgress(session.transferId).collect {
                             progress ->
+                        if (progress == null) return@collect
                         _currentProgress.value = progress
                         lastActivityMs = System.currentTimeMillis()
-                        if (progress != null &&
-                                (progress.status == TransferStatus.COMPLETED ||
+                        if ((progress.status == TransferStatus.COMPLETED ||
                                         progress.status == TransferStatus.FAILED ||
                                         progress.status == TransferStatus.CANCELLED) &&
-                                transferRepository.isReceiveArmedFlow.value &&
-                                transferRepository.batchQueueFlow.value.isEmpty()
+                            transferRepository.isReceiveArmedFlow.value &&
+                            transferRepository.batchQueueFlow.value.isEmpty()
                         ) {
                             transferRepository.resumeArmedReceiveIfNeeded(
                                     settingsRepository.getReceiveDestDir()
@@ -80,21 +83,27 @@ constructor(
         // Background detector for incoming external transfers
         viewModelScope.launch {
             while (true) {
-                val currentStatus = _currentProgress.value?.status
-                val isIdleOrDone =
-                        activeSession.value == null ||
-                                currentStatus == TransferStatus.COMPLETED ||
-                                currentStatus == TransferStatus.FAILED ||
-                                currentStatus == TransferStatus.CANCELLED
+                try {
+                    val currentStatus = _currentProgress.value?.status
+                    val isIdleOrDone =
+                            activeSession.value == null ||
+                                    currentStatus == TransferStatus.COMPLETED ||
+                                    currentStatus == TransferStatus.FAILED ||
+                                    currentStatus == TransferStatus.CANCELLED
 
-                if (isIdleOrDone) {
-                    val prevSessionId = activeSession.value?.transferId
-                    val saveDir = settingsRepository.getReceiveDestDir()
-                    val incoming = transferRepository.pollPendingIncomingTransfer(saveDir)
-                    if (incoming != null && incoming.transferId != prevSessionId) {
-                        lastActivityMs = System.currentTimeMillis()
-                        _selectedTab.value = 0 // Auto-switch to unified Hub
+                    if (isIdleOrDone) {
+                        val prevSessionId = activeSession.value?.transferId
+                        val saveDir = settingsRepository.getReceiveDestDir()
+                        // Record receives that completed before a poll could observe them.
+                        transferRepository.syncCompletedIncomingTransfers()
+                        val incoming = transferRepository.pollPendingIncomingTransfer(saveDir)
+                        if (incoming != null && incoming.transferId != prevSessionId) {
+                            lastActivityMs = System.currentTimeMillis()
+                            _selectedTab.value = 0 // Auto-switch to unified Hub
+                        }
                     }
+                } catch (e: Exception) {
+                    Log.e("TurboTransfer", "Incoming transfer detector error", e)
                 }
                 val pollIntervalMs =
                         if (isListening.value || isReceiveArmed.value) 400L else 1500L

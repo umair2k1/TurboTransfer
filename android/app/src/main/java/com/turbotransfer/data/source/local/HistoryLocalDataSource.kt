@@ -21,12 +21,28 @@ class HistoryLocalDataSource @Inject constructor(
 ) {
     private val prefsName = "turbotransfer_history"
     private val keyHistory = "history_json"
+    private val keySeenIncoming = "seen_incoming_ids"
 
     private val _historyFlow = MutableStateFlow<List<HistoryItem>>(emptyList())
     val historyFlow = _historyFlow.asStateFlow()
 
     private val prefs: SharedPreferences by lazy {
         context.getSharedPreferences(prefsName, Context.MODE_PRIVATE)
+    }
+
+    /** Receives already mirrored from core, including rows the user later deleted. */
+    private val seenIncomingIds: MutableSet<String> by lazy {
+        prefs.getStringSet(keySeenIncoming, emptySet())?.toMutableSet() ?: mutableSetOf()
+    }
+
+    @Synchronized
+    fun isIncomingSeen(id: String): Boolean = id in seenIncomingIds
+
+    @Synchronized
+    fun markIncomingSeen(id: String) {
+        if (seenIncomingIds.add(id)) {
+            prefs.edit().putStringSet(keySeenIncoming, seenIncomingIds).apply()
+        }
     }
 
     init {
@@ -72,6 +88,7 @@ class HistoryLocalDataSource @Inject constructor(
 
     @Synchronized
     fun addTransferRecord(record: HistoryItem) {
+        markIncomingSeen(record.id)
         val currentList = _historyFlow.value.toMutableList()
         currentList.removeAll { it.id == record.id }
         currentList.add(0, record)
@@ -115,6 +132,7 @@ class HistoryLocalDataSource @Inject constructor(
 
     @Synchronized
     fun deleteRecord(id: String) {
+        markIncomingSeen(id)
         val currentList = _historyFlow.value.toMutableList()
         currentList.removeAll { it.id == id }
         _historyFlow.value = currentList
@@ -123,6 +141,7 @@ class HistoryLocalDataSource @Inject constructor(
 
     @Synchronized
     fun clearHistory() {
+        _historyFlow.value.forEach { markIncomingSeen(it.id) }
         _historyFlow.value = emptyList()
         prefs.edit().remove(keyHistory).apply()
     }

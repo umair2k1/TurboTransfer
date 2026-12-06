@@ -18,6 +18,7 @@ import javax.inject.Singleton
 open class DiscoveryRepositoryImpl(
     private val networkProbeDataSource: NetworkProbeDataSource?,
     private val dispatcherProvider: DispatcherProvider?,
+    private val transferRepository: TransferRepositoryImpl?,
     @Suppress("UNUSED_PARAMETER") dummy: Unit?
 ) {
     private val peerNameCache = mutableMapOf<String, String>()
@@ -41,10 +42,11 @@ open class DiscoveryRepositoryImpl(
     @Inject
     constructor(
         networkProbeDataSource: NetworkProbeDataSource,
-        dispatcherProvider: DispatcherProvider
-    ) : this(networkProbeDataSource, dispatcherProvider, null)
+        dispatcherProvider: DispatcherProvider,
+        transferRepository: TransferRepositoryImpl
+    ) : this(networkProbeDataSource, dispatcherProvider, transferRepository, null)
 
-    constructor() : this(null, null, null)
+    constructor() : this(null, null, null, null)
 
     /**
      * Shares one background discovery loop across all ViewModels so UI screens never duplicate
@@ -54,7 +56,16 @@ open class DiscoveryRepositoryImpl(
 
     private fun buildReceiverDiscoveryFlow(): Flow<DiscoveredReceiverInfo?> = flow {
         while (true) {
-            val usbTunnelFound = networkProbeDataSource?.probeUsbTunnel() ?: false
+            val isLocalReceiving = transferRepository?.isListeningFlow?.value == true
+            if (isLocalReceiving) {
+                // Local receive server binds 0.0.0.0:9876, so loopback 9876 is this device itself.
+                peerNameCache.remove("127.0.0.1:9876")
+            }
+            val usbTunnelFound = if (isLocalReceiving) {
+                false
+            } else {
+                networkProbeDataSource?.probeUsbTunnel() ?: false
+            }
             val usbTetherIp = networkProbeDataSource?.probeCandidateUsbTetherReceivers()
             val wifiReceiverIp = networkProbeDataSource?.probeCandidateWifiReceivers()
 
@@ -76,16 +87,29 @@ open class DiscoveryRepositoryImpl(
                     if (!resolved.isNullOrBlank()) {
                         peerNameCache[primaryEndpoint] = resolved
                         if (wifiAddr.isNotEmpty()) peerNameCache[wifiAddr] = resolved
+                    } else {
+                        peerNameCache.remove(primaryEndpoint)
                     }
                     lastHelloProbeMs = now
                 }
             }
-            val resolvedName = peerNameCache[primaryEndpoint]
+            val stillLocalReceiving = transferRepository?.isListeningFlow?.value == true
+            val effectiveUsbTunnel = usbTunnelFound && !stillLocalReceiving
+            val effectiveUsbFound = effectiveUsbTunnel || (usbTetherIp != null)
+            if (stillLocalReceiving) {
+                peerNameCache.remove("127.0.0.1:9876")
+            }
+            val effectivePrimaryEndpoint = when {
+                effectiveUsbTunnel -> "127.0.0.1:9876"
+                usbTetherIp != null -> "$usbTetherIp:9876"
+                else -> wifiAddr
+            }
+            val resolvedName = peerNameCache[effectivePrimaryEndpoint]
                 ?: peerNameCache[wifiAddr]
                 ?: "Nearby PC"
 
-            val receiver = if (usbFound && wifiFound) {
-                val usbTarget = if (usbTunnelFound) "127.0.0.1:9876" else "$usbTetherIp:9876#usb"
+            val receiver = if (effectiveUsbFound && wifiFound) {
+                val usbTarget = if (effectiveUsbTunnel) "127.0.0.1:9876" else "$usbTetherIp:9876#usb"
                 DiscoveredReceiverInfo(
                     address = "$usbTarget,$wifiAddr",
                     displayName = resolvedName,
@@ -94,9 +118,9 @@ open class DiscoveryRepositoryImpl(
                     isUsbAvailable = true,
                     isWifiAvailable = true
                 )
-            } else if (usbFound) {
+            } else if (effectiveUsbFound) {
                 val addr = listOfNotNull(
-                    if (usbTunnelFound) "127.0.0.1:9876" else null,
+                    if (effectiveUsbTunnel) "127.0.0.1:9876" else null,
                     usbTetherIp?.let { "$it:9876#usb" }
                 ).joinToString(",")
                 DiscoveredReceiverInfo(

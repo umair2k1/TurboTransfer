@@ -52,7 +52,10 @@ constructor(
             discoveryRepository.observeReceiverDiscovery().collect { receiver ->
                 calibrationJob?.cancel()
                 if (receiver != null) {
-                    transferRepository.setActivePeerName(receiver.displayName)
+                    val isIncomingActive = transferRepository.activeSessionFlow.value?.isOutgoing == false
+                    if (!isIncomingActive && !transferRepository.isListeningFlow.value) {
+                        transferRepository.setActivePeerName(receiver.displayName)
+                    }
                 }
                 _uiState.update { current ->
                     val updatedAddress =

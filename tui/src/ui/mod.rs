@@ -617,6 +617,7 @@ mod tests {
             usb_errors: 0,
             wifi_errors: 0,
             status: TransferStatus::InProgress,
+            peer_name: None,
         }
     }
 
@@ -689,6 +690,7 @@ mod tests {
             file_size: 4096,
             status: TransferStatus::Completed,
             role: TransferRole::Receiver,
+            peer_name: None,
         }];
 
         let mut term = Terminal::new(TestBackend::new(100, 30)).unwrap();
@@ -791,6 +793,7 @@ mod tests {
                 file_size: 512 * 1024 * 1024,
                 status: TransferStatus::Completed,
                 role: TransferRole::Sender,
+                peer_name: None,
             },
             report: Some(report),
             log_lines: vec!["   12ms | INFO | FINALIZE | Session | Transfer completed".to_string()],

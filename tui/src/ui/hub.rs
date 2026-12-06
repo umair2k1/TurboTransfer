@@ -452,7 +452,12 @@ fn render_active_transfer(f: &mut Frame, app: &AppState, area: Rect, full_area: 
     } else {
         "Receiving from"
     };
-    let peer = app.active_peer_name();
+    let peer = p_opt
+        .and_then(|p| p.peer_name.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| app.active_peer_name());
 
     let eta_badge = if is_paused {
         "Paused".to_string()

@@ -11,6 +11,22 @@ use crate::protocol::{
 use crate::transport::UsbTransport;
 
 static LOCAL_DEVICE_NAME: LazyLock<Mutex<Option<String>>> = LazyLock::new(|| Mutex::new(None));
+static LOCAL_DEVICE_ID: LazyLock<Uuid> = LazyLock::new(Uuid::new_v4);
+
+/// Returns a process-stable identifier used in protocol `Hello` handshakes to detect self-probes.
+pub fn get_local_device_id() -> Uuid {
+    *LOCAL_DEVICE_ID
+}
+
+/// Normalizes a peer-advertised device name, ignoring blank or generic placeholder names.
+pub fn normalize_peer_name(raw: &str) -> Option<String> {
+    let name = raw.trim();
+    if name.is_empty() || name == "TurboReceiver" || name == "TurboSender" {
+        None
+    } else {
+        Some(name.to_string())
+    }
+}
 
 /// Sets the human-readable local device name advertised in protocol `Hello` handshakes.
 pub fn set_local_device_name(name: String) {
@@ -55,7 +71,7 @@ pub async fn probe_peer_hello(address: &str, timeout_ms: u64) -> Option<String> 
         let mut stream = tokio::net::TcpStream::connect(clean_addr).await.ok()?;
         let _ = stream.set_nodelay(true);
         let hello = Message::Hello(HelloData {
-            device_id: Uuid::new_v4(),
+            device_id: get_local_device_id(),
             device_name: get_local_device_name(),
             protocol_version: CURRENT_PROTOCOL_VERSION,
         });
@@ -65,12 +81,10 @@ pub async fn probe_peer_hello(address: &str, timeout_ms: u64) -> Option<String> 
         let mut reader = FrameReader::new(stream);
         match reader.read_frame().await {
             Ok(Some(Message::Hello(peer))) => {
-                let name = peer.device_name.trim().to_string();
-                if name.is_empty() || name == "TurboReceiver" || name == "TurboSender" {
-                    None
-                } else {
-                    Some(name)
+                if peer.device_id == get_local_device_id() {
+                    return None;
                 }
+                normalize_peer_name(&peer.device_name)
             }
             _ => None,
         }
@@ -384,4 +398,44 @@ pub fn get_devices() -> Vec<DeviceInfo> {
     }
 
     devices
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    async fn spawn_mock_hello_server(device_id: Uuid, device_name: &str) -> std::net::SocketAddr {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let name = device_name.to_string();
+        tokio::spawn(async move {
+            if let Ok((mut stream, _)) = listener.accept().await {
+                let mut reader = FrameReader::new(&mut stream);
+                let _ = reader.read_frame().await;
+                let reply = Message::Hello(HelloData {
+                    device_id,
+                    device_name: name,
+                    protocol_version: CURRENT_PROTOCOL_VERSION,
+                });
+                let frame = encode_frame(&reply).unwrap();
+                let _ = stream.write_all(&frame).await;
+                let _ = stream.flush().await;
+            }
+        });
+        addr
+    }
+
+    #[tokio::test]
+    async fn probe_peer_hello_ignores_self_device_id() {
+        let addr = spawn_mock_hello_server(get_local_device_id(), "MyOwnPhone").await;
+        let probed = probe_peer_hello(&addr.to_string(), 500).await;
+        assert_eq!(probed, None);
+    }
+
+    #[tokio::test]
+    async fn probe_peer_hello_returns_remote_peer_name() {
+        let addr = spawn_mock_hello_server(Uuid::new_v4(), "  DesktopHost  ").await;
+        let probed = probe_peer_hello(&addr.to_string(), 500).await;
+        assert_eq!(probed.as_deref(), Some("DesktopHost"));
+    }
 }

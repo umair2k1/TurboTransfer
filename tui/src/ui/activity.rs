@@ -296,7 +296,14 @@ fn render_inspector_drawer(
 
     // Breakdown view
     let mut lines = vec![Line::from("")];
-    let peer = app.active_peer_name();
+    let peer = insp
+        .summary
+        .peer_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| app.active_peer_name());
     let insight = summarize_bottleneck(insp.report.as_ref(), &peer);
 
     if let Some(ref rep) = insp.report {

@@ -157,7 +157,7 @@ impl UsbTransport {
 
     /// Connects to an ADB-forwarded TCP tunnel directly using the specified configuration.
     pub async fn connect(config: UsbTransportConfig) -> Result<Self, TransportError> {
-        let devices = Self::list_adb_devices()?;
+        let devices = Self::list_adb_devices().unwrap_or_default();
         let target_device = match &config.device_serial {
             Some(serial) => devices.into_iter().find(|d| d.serial == *serial && d.state == "device"),
             None => devices.into_iter().find(|d| d.state == "device"),

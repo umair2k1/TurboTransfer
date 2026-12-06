@@ -399,4 +399,32 @@ class SendViewModelTest {
         assertEquals("", viewModel.uiState.value.customAddress)
         assertEquals("10.248.133.137:9876#usb,10.128.127.60:9876", resolveEffectiveTarget(viewModel.uiState.value))
     }
+
+    @Test
+    fun discoveryDoesNotOverwriteActivePeerNameDuringIncomingReceive() = runTest(testDispatcher) {
+        fakeTransferRepo.setActivePeerName("DesktopSender")
+        fakeTransferRepo.setActiveSession(
+            TransferSession(
+                transferId = "rx-1",
+                fileName = "movie.mkv",
+                fileSize = 1024L,
+                formattedSize = "1.0 KB",
+                filePath = "/sdcard/Download/movie.mkv",
+                isOutgoing = false,
+                peerName = "DesktopSender"
+            )
+        )
+
+        fakeDiscoveryRepo.discoveredFlow.value = DiscoveredReceiverInfo(
+            address = "192.168.1.50:9876",
+            displayName = "OtherDevice",
+            transport = "5 GHz",
+            isReady = true,
+            isUsbAvailable = false,
+            isWifiAvailable = true
+        )
+        advanceUntilIdle()
+
+        assertEquals("DesktopSender", fakeTransferRepo.activePeerNameFlow.value)
+    }
 }

@@ -50,6 +50,8 @@ pub struct TransferMeta {
     pub transport_stats: TransportStatsMap,
     #[serde(default)]
     pub source_file_path: Option<String>,
+    #[serde(default)]
+    pub peer_name: Option<String>,
 }
 
 impl TransferMeta {
@@ -79,6 +81,7 @@ impl TransferMeta {
             updated_at: now,
             transport_stats: TransportStatsMap::default(),
             source_file_path: None,
+            peer_name: None,
         }
     }
 }

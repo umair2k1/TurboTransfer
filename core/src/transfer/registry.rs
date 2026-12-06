@@ -33,6 +33,8 @@ pub struct TransferProgress {
     pub usb_errors: u64,
     pub wifi_errors: u64,
     pub status: TransferStatus,
+    #[serde(default)]
+    pub peer_name: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -42,6 +44,8 @@ pub struct TransferSummary {
     pub file_size: u64,
     pub status: TransferStatus,
     pub role: TransferRole,
+    #[serde(default)]
+    pub peer_name: Option<String>,
 }
 
 pub struct ActiveTransferRecord {
@@ -61,6 +65,7 @@ pub struct ActiveTransferRecord {
     pub role: TransferRole,
     pub status: Arc<Mutex<TransferStatus>>,
     pub transport_name: String,
+    pub peer_name: Mutex<Option<String>>,
     pub last_error: Arc<Mutex<Option<String>>>,
     pub actor_handle: Option<MetaActorHandle>,
     pub source_file_path: Option<PathBuf>,
@@ -243,6 +248,7 @@ pub fn register_active_transfer_with_path(
             role,
             status: Arc::new(Mutex::new(TransferStatus::InProgress)),
             transport_name,
+            peer_name: Mutex::new(None),
             last_error: Arc::new(Mutex::new(None)),
             actor_handle: None,
             source_file_path,
@@ -291,6 +297,7 @@ pub fn set_transfer_actor_handle(transfer_id: Uuid, handle: MetaActorHandle) {
                 role: TransferRole::Sender,
                 status: Arc::new(Mutex::new(TransferStatus::InProgress)),
                 transport_name: "".to_string(),
+                peer_name: Mutex::new(None),
                 last_error: Arc::new(Mutex::new(None)),
                 actor_handle: Some(handle),
                 source_file_path: None,
@@ -321,6 +328,21 @@ pub fn update_transfer_transport_name(transfer_id: Uuid, name: String) {
     let mut map = registry.transfers.lock();
     if let Some(record) = map.get_mut(&transfer_id) {
         record.transport_name = name;
+    }
+}
+
+/// Records the human-readable peer device name learned from the protocol `Hello` handshake.
+pub fn set_transfer_peer_name(transfer_id: Uuid, name: Option<String>) {
+    let Some(clean) = name.and_then(|n| super::discovery::normalize_peer_name(&n)) else {
+        return;
+    };
+    let registry = get_registry();
+    let map = registry.transfers.lock();
+    if let Some(record) = map.get(&transfer_id) {
+        *record.peer_name.lock() = Some(clean.clone());
+        if let Some(actor) = &record.actor_handle {
+            actor.try_set_peer_name(clean);
+        }
     }
 }
 
@@ -575,6 +597,8 @@ pub fn get_progress(transfer_id: Uuid) -> Option<TransferProgress> {
         record.wifi_errors.store(wifi_errs, Ordering::Relaxed);
     }
 
+    let peer_name = record.peer_name.lock().clone();
+
     Some(TransferProgress {
         transfer_id: record.transfer_id,
         file_name: record.file_name.clone(),
@@ -594,6 +618,7 @@ pub fn get_progress(transfer_id: Uuid) -> Option<TransferProgress> {
         usb_errors: record.usb_errors.load(Ordering::Relaxed),
         wifi_errors: record.wifi_errors.load(Ordering::Relaxed),
         status,
+        peer_name,
     })
 }
 
@@ -604,6 +629,7 @@ fn record_to_summary(r: &ActiveTransferRecord) -> TransferSummary {
         file_size: r.file_size,
         status: *r.status.lock(),
         role: r.role,
+        peer_name: r.peer_name.lock().clone(),
     }
 }
 
@@ -653,6 +679,7 @@ pub fn get_transfers() -> Vec<TransferSummary> {
                                 file_size: meta.file_size,
                                 status,
                                 role: meta.role,
+                                peer_name: meta.peer_name,
                             }
                         });
                     }
@@ -714,6 +741,35 @@ mod tests {
             "rolling speed should not decay once all bytes are received: {}",
             p.aggregate_throughput_bps
         );
+        remove_active_transfer(tid);
+    }
+
+    #[test]
+    fn test_set_transfer_peer_name_propagates_to_progress_and_summary() {
+        let tid = Uuid::new_v4();
+        register_active_transfer(
+            tid,
+            "incoming.bin".to_string(),
+            8192,
+            TransferRole::Receiver,
+            2,
+            "Wi-Fi".to_string(),
+        );
+
+        set_transfer_peer_name(tid, Some("TurboSender".to_string()));
+        assert_eq!(get_progress(tid).unwrap().peer_name, None);
+
+        set_transfer_peer_name(tid, Some("  DesktopHost  ".to_string()));
+        assert_eq!(
+            get_progress(tid).unwrap().peer_name.as_deref(),
+            Some("DesktopHost")
+        );
+        let summary = get_active_transfers()
+            .into_iter()
+            .find(|s| s.transfer_id == tid)
+            .unwrap();
+        assert_eq!(summary.peer_name.as_deref(), Some("DesktopHost"));
+
         remove_active_transfer(tid);
     }
 }

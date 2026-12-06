@@ -8,8 +8,8 @@ use uuid::Uuid;
 
 use super::registry::{
     get_registry, get_transfer_actor_handle, record_channel_bytes, register_active_transfer,
-    reset_transfer_start_time, set_transfer_actor_handle, set_transfer_status,
-    transfer_control_status, update_transfer_progress,
+    reset_transfer_start_time, set_transfer_actor_handle, set_transfer_peer_name,
+    set_transfer_status, transfer_control_status, update_transfer_progress,
 };
 use super::sender::{
     default_data_dir, default_temp_dir, find_resumable_transfer, DEFAULT_LISTEN_ADDR,
@@ -34,6 +34,24 @@ use crate::util::telemetry::{
 /// abort handles here lets every frontend stop the exact listener it started.
 pub(crate) struct ReceiveListener {
     pub(crate) abort: tokio::task::AbortHandle,
+    pub(crate) is_alive: Arc<AtomicBool>,
+}
+
+struct ListenerCleanupGuard {
+    addr: String,
+    is_alive: Arc<AtomicBool>,
+}
+
+impl Drop for ListenerCleanupGuard {
+    fn drop(&mut self) {
+        self.is_alive.store(false, Ordering::Release);
+        let mut listeners = get_receive_listeners().lock();
+        if let Some(entry) = listeners.get(&self.addr) {
+            if Arc::ptr_eq(&entry.is_alive, &self.is_alive) {
+                listeners.remove(&self.addr);
+            }
+        }
+    }
 }
 
 static RECEIVE_LISTENERS: std::sync::LazyLock<Mutex<HashMap<String, ReceiveListener>>> =
@@ -94,12 +112,14 @@ async fn get_or_init_receive_session(
     offer: &crate::protocol::TransferOfferData,
     dest_dir: &PathBuf,
     telemetry: &Arc<TransferTelemetry>,
+    peer_name: Option<String>,
 ) -> Result<Arc<ActiveReceiveSession>, TransferSessionError> {
     if let Some(existing) = get_active_receive_sessions()
         .lock()
         .get(&offer.transfer_id)
         .cloned()
     {
+        set_transfer_peer_name(offer.transfer_id, peer_name);
         return Ok(existing);
     }
 
@@ -117,9 +137,10 @@ async fn get_or_init_receive_session(
         .get(&offer.transfer_id)
         .cloned();
     let res = if let Some(session) = existing {
+        set_transfer_peer_name(offer.transfer_id, peer_name);
         Ok(session)
     } else {
-        init_receive_session_inner(offer, dest_dir, telemetry).await
+        init_receive_session_inner(offer, dest_dir, telemetry, peer_name).await
     };
 
     drop(guard);
@@ -136,6 +157,7 @@ async fn init_receive_session_inner(
     offer: &crate::protocol::TransferOfferData,
     dest_dir: &PathBuf,
     telemetry: &Arc<TransferTelemetry>,
+    peer_name: Option<String>,
 ) -> Result<Arc<ActiveReceiveSession>, TransferSessionError> {
     let is_ephemeral = offer.purpose != crate::benchmark::TransferPurpose::Normal;
     let effective_dest = if is_ephemeral {
@@ -148,7 +170,7 @@ async fn init_receive_session_inner(
     let file_name = offer.file_name.clone();
     let file_size = offer.file_size;
 
-    let (part_path, final_path, file, pre_us, tracker, completed_set) =
+    let (part_path, final_path, file, pre_us, tracker, completed_set, loaded_peer_name) =
         tokio::task::spawn_blocking(move || -> Result<_, TransferSessionError> {
             std::fs::create_dir_all(&effective_dest)?;
             let (part_path, final_path) =
@@ -159,8 +181,9 @@ async fn init_receive_session_inner(
             crate::util::storage::preallocate_file(&file, file_size)?;
             let pre_us = t_pre.elapsed().as_micros() as u64;
 
-            let (tracker, completed_set) = if !is_ephemeral {
+            let (tracker, completed_set, loaded_peer_name) = if !is_ephemeral {
                 if let Some((_, meta)) = find_resumable_transfer(Some(transfer_id)) {
+                    let saved_peer = meta.peer_name.clone();
                     if !meta.completed_ranges.is_empty() {
                         let mut set = std::collections::HashSet::new();
                         for &(start, end) in &meta.completed_ranges {
@@ -175,27 +198,39 @@ async fn init_receive_session_inner(
                                 &meta.completed_ranges,
                             ),
                             set,
+                            saved_peer,
                         )
                     } else {
                         (
                             InMemoryChunkTracker::new(),
                             std::collections::HashSet::new(),
+                            saved_peer,
                         )
                     }
                 } else {
                     (
                         InMemoryChunkTracker::new(),
                         std::collections::HashSet::new(),
+                        None,
                     )
                 }
             } else {
                 (
                     InMemoryChunkTracker::new(),
                     std::collections::HashSet::new(),
+                    None,
                 )
             };
 
-            Ok((part_path, final_path, file, pre_us, tracker, completed_set))
+            Ok((
+                part_path,
+                final_path,
+                file,
+                pre_us,
+                tracker,
+                completed_set,
+                loaded_peer_name,
+            ))
         })
         .await
         .map_err(|e| {
@@ -223,6 +258,8 @@ async fn init_receive_session_inner(
         }
         crate::benchmark::TransferPurpose::Normal => "Multi-Channel Ingestion".to_string(),
     };
+    let resolved_peer_name = peer_name.or(loaded_peer_name);
+
     register_active_transfer(
         offer.transfer_id,
         offer.file_name.clone(),
@@ -231,6 +268,7 @@ async fn init_receive_session_inner(
         offer.total_chunks,
         transport_label,
     );
+    set_transfer_peer_name(offer.transfer_id, resolved_peer_name.clone());
 
     let is_sender_in_same_process = {
         let reg = get_registry();
@@ -242,7 +280,7 @@ async fn init_receive_session_inner(
 
     if !is_sender_in_same_process && !is_ephemeral {
         let meta_path = default_data_dir().join(format!("{}.meta.json", offer.transfer_id));
-        let initial_meta = TransferMeta::new(
+        let mut initial_meta = TransferMeta::new(
             offer.transfer_id,
             offer.file_id,
             offer.file_name.clone(),
@@ -252,6 +290,8 @@ async fn init_receive_session_inner(
             TransferRole::Receiver,
             Uuid::nil(),
         );
+        initial_meta.peer_name =
+            resolved_peer_name.and_then(|n| super::discovery::normalize_peer_name(&n));
         let (actor_handle, _actor_join) = MetaActor::spawn(meta_path, initial_meta, 100);
         set_transfer_actor_handle(offer.transfer_id, actor_handle);
     }
@@ -427,9 +467,10 @@ pub async fn enter_receive_mode(
 ) -> Result<tokio::task::JoinHandle<Result<PathBuf, TransferSessionError>>, TransferSessionError> {
     let addr = address.as_deref().unwrap_or(DEFAULT_LISTEN_ADDR);
 
-    // 1. Idempotency check: if receive mode is already active on this address or port, reuse existing listener
+    // 1. Idempotency check: prune dead entries and reuse an active listener on this address or port
     {
-        let listeners = get_receive_listeners().lock();
+        let mut listeners = get_receive_listeners().lock();
+        listeners.retain(|_, l| l.is_alive.load(Ordering::Acquire));
         let already_active = listeners.contains_key(addr)
             || listeners.keys().any(|existing| {
                 existing == addr || (existing.ends_with(":9876") && addr.ends_with(":9876"))
@@ -459,26 +500,38 @@ pub async fn enter_receive_mode(
         .await;
     }
 
-    // 3. Bind TCP listener with graceful AddrInUse fallback
-    let listener = match TcpListenerTransport::bind(addr).await {
-        Ok(l) => l,
-        Err(crate::transport::TransportError::Io(ref e))
-            if e.kind() == std::io::ErrorKind::AddrInUse =>
-        {
-            let listeners = get_receive_listeners().lock();
-            if !listeners.is_empty() {
-                log::info!("Receive listener already active on {}", addr);
-                let handle = crate::util::runtime::spawn_task(async move { Ok(dest_dir) });
-                return Ok(handle);
+    // 3. Bind TCP listener with brief retry when a just-aborted listener is releasing the socket
+    let mut bind_attempt = 0usize;
+    let listener = loop {
+        match TcpListenerTransport::bind(addr).await {
+            Ok(l) => break l,
+            Err(crate::transport::TransportError::Io(ref e))
+                if e.kind() == std::io::ErrorKind::AddrInUse =>
+            {
+                let has_live_listener = {
+                    let mut listeners = get_receive_listeners().lock();
+                    listeners.retain(|_, l| l.is_alive.load(Ordering::Acquire));
+                    !listeners.is_empty()
+                };
+                if has_live_listener {
+                    log::info!("Receive listener already active on {}", addr);
+                    let handle = crate::util::runtime::spawn_task(async move { Ok(dest_dir) });
+                    return Ok(handle);
+                }
+                if bind_attempt < 12 {
+                    bind_attempt += 1;
+                    tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                    continue;
+                }
+                return Err(TransferSessionError::Transport(
+                    crate::transport::TransportError::Io(std::io::Error::new(
+                        e.kind(),
+                        format!("Failed to bind TCP listener to {}: {}", addr, e),
+                    )),
+                ));
             }
-            return Err(TransferSessionError::Transport(
-                crate::transport::TransportError::Io(std::io::Error::new(
-                    e.kind(),
-                    format!("Failed to bind TCP listener to {}: {}", addr, e),
-                )),
-            ));
+            Err(e) => return Err(TransferSessionError::Transport(e)),
         }
-        Err(e) => return Err(TransferSessionError::Transport(e)),
     };
 
     let bound_addr = listener.local_addr()?.to_string();
@@ -552,9 +605,15 @@ pub async fn enter_receive_mode(
     }
 
     let bound_addr_cleanup = bound_addr.clone();
+    let is_alive = Arc::new(AtomicBool::new(true));
+    let is_alive_task = is_alive.clone();
     let (completion_tx, mut completion_rx) = tokio::sync::mpsc::unbounded_channel();
 
     let handle = crate::util::runtime::spawn_task(async move {
+        let _guard = ListenerCleanupGuard {
+            addr: bound_addr_cleanup,
+            is_alive: is_alive_task,
+        };
         loop {
             tokio::select! {
                 accept_res = listener.accept() => {
@@ -576,7 +635,6 @@ pub async fn enter_receive_mode(
                             });
                         }
                         Err(e) => {
-                            get_receive_listeners().lock().remove(&bound_addr_cleanup);
                             return Err(TransferSessionError::Transport(e));
                         }
                     }
@@ -593,6 +651,7 @@ pub async fn enter_receive_mode(
         bound_addr,
         ReceiveListener {
             abort: handle.abort_handle(),
+            is_alive,
         },
     );
 
@@ -625,9 +684,11 @@ pub(crate) async fn handle_incoming_receive_transport(
         ));
     }
 
+    let peer_name = crate::transfer::discovery::normalize_peer_name(&peer_hello.device_name);
+
     // Reply Hello
     let receiver_hello = Message::Hello(HelloData {
-        device_id: Uuid::new_v4(),
+        device_id: crate::transfer::discovery::get_local_device_id(),
         device_name: crate::transfer::discovery::get_local_device_name(),
         protocol_version: CURRENT_PROTOCOL_VERSION,
     });
@@ -667,7 +728,7 @@ pub(crate) async fn handle_incoming_receive_transport(
     );
 
     // 3. Get or create ActiveReceiveSession
-    let session = get_or_init_receive_session(&offer, &dest_dir, &telemetry).await?;
+    let session = get_or_init_receive_session(&offer, &dest_dir, &telemetry, peer_name).await?;
     let actor_handle = get_transfer_actor_handle(offer.transfer_id);
 
     // 4. Send TransferAccept
@@ -1164,16 +1225,23 @@ mod tests {
         let dest = temp_dir.path().to_path_buf();
 
         let (r1, r2) = tokio::join!(
-            get_or_init_receive_session(&offer, &dest, &tel),
-            get_or_init_receive_session(&offer, &dest, &tel),
+            get_or_init_receive_session(&offer, &dest, &tel, Some("DesktopPeer".to_string())),
+            get_or_init_receive_session(&offer, &dest, &tel, None),
         );
         let s1 = r1.unwrap();
         let s2 = r2.unwrap();
         assert!(Arc::ptr_eq(&s1, &s2));
+        assert_eq!(
+            crate::transfer::registry::get_progress(transfer_id)
+                .and_then(|p| p.peer_name)
+                .as_deref(),
+            Some("DesktopPeer")
+        );
         assert_eq!(std::fs::metadata(&s1.part_path).unwrap().len(), offer.file_size);
         assert!(!RECEIVE_INIT_LOCKS.lock().contains_key(&transfer_id));
 
         cancel_receive_session(transfer_id);
+        crate::transfer::registry::remove_active_transfer(transfer_id);
         s1.disk_tx.close();
         let handles = std::mem::take(&mut *s1.worker_handles.lock());
         for h in handles {

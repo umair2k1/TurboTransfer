@@ -1003,6 +1003,14 @@ impl AppState {
                         .max(self.active_peak_mbps)
                         .max(avg_mbps);
 
+                    let verdict_peer = p
+                        .peer_name
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                        .unwrap_or_else(|| self.active_peer_name());
+
                     self.completed_verdict = Some(CompletedVerdict {
                         transfer_id: id,
                         file_name: display_name,
@@ -1015,7 +1023,7 @@ impl AppState {
                         wifi_mbps,
                         usb_bytes,
                         wifi_bytes,
-                        peer_name: self.active_peer_name(),
+                        peer_name: verdict_peer,
                         is_outgoing: self.active_is_outgoing,
                         report: report.clone(),
                     });

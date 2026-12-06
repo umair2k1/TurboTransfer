@@ -55,6 +55,7 @@ mod tests {
                 file_size: 1024,
                 status: TransferStatus::Paused,
                 role: TransferRole::Sender,
+                peer_name: None,
             },
             TransferSummary {
                 transfer_id: Uuid::new_v4(),
@@ -62,6 +63,7 @@ mod tests {
                 file_size: 2048,
                 status: TransferStatus::Completed,
                 role: TransferRole::Receiver,
+                peer_name: None,
             },
             TransferSummary {
                 transfer_id: Uuid::new_v4(),
@@ -69,6 +71,7 @@ mod tests {
                 file_size: 4096,
                 status: TransferStatus::Completed,
                 role: TransferRole::Sender,
+                peer_name: None,
             },
         ];
 

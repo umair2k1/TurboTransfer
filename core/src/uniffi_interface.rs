@@ -91,6 +91,7 @@ pub struct FfiTransferProgress {
     pub usb_errors: u64,
     pub wifi_errors: u64,
     pub status: FfiTransferStatus,
+    pub peer_name: Option<String>,
 }
 
 #[derive(uniffi::Record)]
@@ -108,6 +109,7 @@ pub struct FfiTransferSummary {
     pub file_size: u64,
     pub status: FfiTransferStatus,
     pub role: FfiTransferRole,
+    pub peer_name: Option<String>,
 }
 
 #[derive(uniffi::Record, Debug, Clone)]
@@ -627,6 +629,7 @@ pub fn get_progress(transfer_id: String) -> Option<FfiTransferProgress> {
         usb_errors: p.usb_errors,
         wifi_errors: p.wifi_errors,
         status: p.status.into(),
+        peer_name: p.peer_name,
     })
 }
 
@@ -650,6 +653,7 @@ fn to_ffi_summary(t: crate::transfer::api::TransferSummary) -> FfiTransferSummar
         file_size: t.file_size,
         status: t.status.into(),
         role: t.role.into(),
+        peer_name: t.peer_name,
     }
 }
 

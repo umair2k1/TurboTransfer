@@ -10,6 +10,7 @@ import com.turbotransfer.domain.model.BottleneckFormatter
 import com.turbotransfer.domain.model.HistoryItem
 import com.turbotransfer.domain.model.TransferProgressInfo
 import com.turbotransfer.domain.model.TransferStatus
+import com.turbotransfer.domain.model.toPlaceholderProgress
 import com.turbotransfer.data.repository.HistoryRepositoryImpl
 import com.turbotransfer.data.repository.SettingsRepositoryImpl
 import com.turbotransfer.data.repository.TransferRepositoryImpl
@@ -59,8 +60,13 @@ class TransferViewModel @Inject constructor(
                 if (session != null) {
                     speedSum = 0.0
                     speedSampleCount = 0
-                    _uiState.update {
-                        it.copy(
+                    _uiState.update { current ->
+                        val sessionPeer = session.peerName?.trim()?.takeIf { it.isNotEmpty() }
+                            ?: if (session.isOutgoing) current.peerName else "Nearby PC"
+                        current.copy(
+                            peerName = sessionPeer,
+                            progress = current.progress?.takeIf { it.transferId == session.transferId }
+                                ?: session.toPlaceholderProgress(),
                             peakTotalSpeed = 0.0,
                             peakUsbSpeed = 0.0,
                             peakWifiSpeed = 0.0,
@@ -69,7 +75,7 @@ class TransferViewModel @Inject constructor(
                     }
 
                     transferRepository.observeTransferProgress(session.transferId).collect { progress ->
-                        handleProgressUpdate(progress, session)
+                        if (progress != null) handleProgressUpdate(progress, session)
                     }
                 } else {
                     _uiState.update { it.copy(progress = null) }
@@ -79,8 +85,14 @@ class TransferViewModel @Inject constructor(
     }
 
     private fun handleProgressUpdate(progress: TransferProgressInfo?, session: com.turbotransfer.domain.model.TransferSession) {
-        _uiState.update { it.copy(progress = progress) }
-        if (progress == null) return
+        if (progress == null) {
+            _uiState.update { it.copy(progress = null) }
+            return
+        }
+
+        val resolvedPeer = progress.peerName?.trim()?.takeIf { it.isNotEmpty() }
+            ?: session.peerName?.trim()?.takeIf { it.isNotEmpty() }
+            ?: _uiState.value.peerName
 
         val speed = progress.aggregateSpeedMBps
         val usbSpeed = progress.usbSpeedMBps
@@ -88,6 +100,8 @@ class TransferViewModel @Inject constructor(
 
         _uiState.update { current ->
             current.copy(
+                progress = progress,
+                peerName = resolvedPeer.ifBlank { current.peerName },
                 peakTotalSpeed = maxOf(current.peakTotalSpeed, speed),
                 peakUsbSpeed = maxOf(current.peakUsbSpeed, usbSpeed),
                 peakWifiSpeed = maxOf(current.peakWifiSpeed, wifiSpeed)
@@ -132,7 +146,7 @@ class TransferViewModel @Inject constructor(
             val saveDir = settingsRepository.getReceiveDestDir()
             val finalPath = session.filePath.ifBlank { File(saveDir, progress.fileName).absolutePath }
 
-            val peerName = _uiState.value.peerName
+            val peerName = resolvedPeer
             val item = HistoryItem(
                 id = session.transferId,
                 fileName = session.fileName.ifBlank { progress.fileName },
@@ -198,6 +212,7 @@ class TransferViewModel @Inject constructor(
                 peakSpeedMBps = 0.0,
                 usbSpeedMBps = 0.0,
                 wifiSpeedMBps = 0.0,
+                peerName = resolvedPeer,
                 status = if (progress.status == TransferStatus.FAILED) "Failed" else "Cancelled"
             )
             historyRepository.addTransferRecord(item)

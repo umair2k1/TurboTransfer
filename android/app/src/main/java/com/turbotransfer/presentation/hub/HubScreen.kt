@@ -46,6 +46,7 @@ import com.turbotransfer.domain.model.SelectedFileInfo
 import com.turbotransfer.domain.model.TransferProgressInfo
 import com.turbotransfer.domain.model.TransferSession
 import com.turbotransfer.domain.model.TransferStatus
+import com.turbotransfer.domain.model.toPlaceholderProgress
 import com.turbotransfer.presentation.components.*
 import com.turbotransfer.presentation.receive.ReceiveUiState
 import com.turbotransfer.presentation.receive.ReceiveViewModel
@@ -149,7 +150,7 @@ fun HubScreen(
         )
     }
 
-    val progress = transferState.progress
+    val progress = transferState.progress ?: transferState.activeSession?.toPlaceholderProgress()
     val isLiveOrPaused = progress != null &&
         (progress.status == TransferStatus.IN_PROGRESS || progress.status == TransferStatus.PAUSED)
 
@@ -930,11 +931,14 @@ private fun ActiveTransferCanvas(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
+                val activePeer = progress.peerName?.trim()?.takeIf { it.isNotEmpty() }
+                    ?: transferState.activeSession?.peerName?.trim()?.takeIf { it.isNotEmpty() }
+                    ?: transferState.peerName
                 Text(
                     text = buildAnnotatedString {
                         append("$directionWord ")
                         withStyle(SpanStyle(fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.onSurface)) {
-                            append(transferState.peerName)
+                            append(activePeer)
                         }
                     },
                     style = MaterialTheme.typography.titleMedium,

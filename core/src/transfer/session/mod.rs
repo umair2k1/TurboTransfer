@@ -221,8 +221,11 @@ pub async fn send_file_session_multipath_ext(
             let peer_hello = transport.receive_frame().await?.ok_or_else(|| {
                 TransferSessionError::UnexpectedMessage("EOF during Hello".into())
             })?;
-            let peer_version = match peer_hello {
-                Message::Hello(h) => h.protocol_version,
+            let (peer_version, peer_name) = match peer_hello {
+                Message::Hello(h) => (
+                    h.protocol_version,
+                    crate::transfer::discovery::normalize_peer_name(&h.device_name),
+                ),
                 other => {
                     return Err(TransferSessionError::UnexpectedMessage(format!(
                         "Expected Hello, got {:?}",
@@ -230,6 +233,9 @@ pub async fn send_file_session_multipath_ext(
                     )));
                 }
             };
+            if peer_name.is_some() {
+                crate::transfer::registry::set_transfer_peer_name(transfer_id, peer_name);
+            }
             if peer_version < MIN_SUPPORTED_PROTOCOL_VERSION {
                 return Err(TransferSessionError::Protocol(
                     ProtocolError::DeserializationError(format!(
